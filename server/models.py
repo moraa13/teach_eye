@@ -100,7 +100,25 @@ class Task(Base):
     task_source = Column(String, nullable=True)
     source_external_id = Column(String, nullable=True)
 
+    # ── Task-bank fields (Session 19) ──────────────────────────────────────
+    # These promote the queryable axes (difficulty, ОГЭ task number, template identity, dedupe
+    # hash) to real columns; rich content keeps living in task_spec_json. bank_status is distinct
+    # from task_spec_status: the former is the editorial lifecycle, the latter the AI-ingest state.
+    difficulty = Column(String, nullable=True, index=True)        # easy | medium | hard
+    difficulty_score = Column(Integer, nullable=True)             # optional fine 0..100 for sorting
+    oge_task_number = Column(Integer, nullable=True, index=True)  # ОГЭ задание № 1..15 (the "type" axis)
+    answer_format = Column(String, nullable=True)                 # denormalized from spec for filtering
+    canonical_answer = Column(Text, nullable=True)                # verified answer in flat graded form
+    verify_kind = Column(String, nullable=True)                   # exact | set | numeric | regex | none
+    verify_meta_json = Column(Text, nullable=True)                # tolerance / separator / pattern rules
+    bank_status = Column(String, nullable=True)                   # draft | review | published | archived
+    template_id = Column(Integer, ForeignKey("task_templates.id"), nullable=True)
+    variant_seed = Column(String, nullable=True)                  # seed used to generate this variant
+    content_hash = Column(String, nullable=True, index=True)      # normalized(stem+answer) hash for dedupe
+
     submissions = relationship("Submission", back_populates="task")
+    topic_links = relationship("TaskTopicLink", back_populates="task", cascade="all, delete-orphan")
+    template = relationship("TaskTemplate", back_populates="variants")
 
 
 class Session(Base):
@@ -333,3 +351,106 @@ class LessonStarEvent(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
     participant_state = relationship("LessonParticipantState", back_populates="star_events")
+
+
+# ===========================================================================
+# Task bank (Session 19) — categorized OGE problem store, templates, ingest staging.
+# Content stays in Task.task_spec_json; these tables hold the queryable axes and the
+# ingestion pipeline's review queue. See shared/oge_taxonomy.py for the seeded topic tree.
+# ===========================================================================
+
+
+class TaskTopic(Base):
+    """A node in the informatics topic taxonomy (a self-referential tree).
+
+    Kept as a tree (parent_id) so the taxonomy can deepen or be re-labelled by editing rows and
+    re-running the seed — never an Alembic migration. oge_task_number links a topic to its ОГЭ
+    task slot when applicable; category nodes leave it NULL.
+    """
+
+    __tablename__ = "task_topics"
+
+    id = Column(Integer, primary_key=True, index=True)
+    slug = Column(String, nullable=False, unique=True, index=True)
+    title = Column(String, nullable=False)
+    parent_id = Column(Integer, ForeignKey("task_topics.id"), nullable=True)
+    oge_task_number = Column(Integer, nullable=True, index=True)
+    sort_order = Column(Integer, default=0)
+    meta_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    children = relationship("TaskTopic", backref="parent", remote_side=[id])
+    task_links = relationship("TaskTopicLink", back_populates="topic", cascade="all, delete-orphan")
+
+
+class TaskTopicLink(Base):
+    """Many-to-many between a Task and the topics it covers (one may be primary)."""
+
+    __tablename__ = "task_topic_links"
+    __table_args__ = (
+        UniqueConstraint("task_id", "topic_id", name="uq_task_topic"),
+        Index("ix_task_topic_links_topic", "topic_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=False)
+    topic_id = Column(Integer, ForeignKey("task_topics.id"), nullable=False)
+    is_primary = Column(Boolean, default=False)
+
+    task = relationship("Task", back_populates="topic_links")
+    topic = relationship("TaskTopic", back_populates="task_links")
+
+
+class TaskTemplate(Base):
+    """A parameterized task recipe — toggling its params with a seed generates a Task variant.
+
+    template_json holds the param schema + render recipe (schema_version "oge_template_v1").
+    Generated variants are ordinary Task rows whose template_id points back here.
+    """
+
+    __tablename__ = "task_templates"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, nullable=False)
+    oge_task_number = Column(Integer, nullable=True, index=True)
+    difficulty = Column(String, nullable=True)
+    widget_type = Column(String, nullable=True)
+    base_topic_id = Column(Integer, ForeignKey("task_topics.id"), nullable=True)
+    schema_version = Column(String, nullable=True)
+    template_json = Column(Text, nullable=True)
+    author_name = Column(String, nullable=True)
+    status = Column(String, default="draft")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    base_topic = relationship("TaskTopic")
+    variants = relationship("Task", back_populates="template")
+
+
+class TaskDraft(Base):
+    """Ingestion staging row — adapters write here, never directly to Task.
+
+    A draft is reviewed (topics + difficulty confirmed) and then committed into a real Task, or
+    rejected. content_hash collisions set dup_of_task_id so scraped/LLM noise never lands twice.
+    """
+
+    __tablename__ = "task_drafts"
+    __table_args__ = (
+        Index("ix_task_drafts_status", "status"),
+        Index("ix_task_drafts_content_hash", "content_hash"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    source_kind = Column(String, nullable=False)   # scrape | pdf | docx | screenshot | manual
+    source_ref = Column(String, nullable=True)     # url / filename / catalog id
+    raw_blob = Column(LargeBinary, nullable=True)  # original image bytes, if any
+    raw_text = Column(Text, nullable=True)         # extracted raw text, if any
+    draft_json = Column(Text, nullable=True)       # CanonicalTaskDraft serialized for review/edit
+    proposed_topic_slugs = Column(Text, nullable=True)  # JSON array of suggested topic slugs
+    content_hash = Column(String, nullable=True)
+    status = Column(String, default="new")         # new|needs_review|approved|rejected|committed|duplicate
+    dup_of_task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    committed_task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    ingest_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
