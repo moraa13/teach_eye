@@ -1,6 +1,6 @@
-const { contextBridge } = require('electron')
+const { contextBridge } = require("electron");
 
-contextBridge.exposeInMainWorld('teachEyeDesktop', {
+contextBridge.exposeInMainWorld("teachEyeDesktop", {
   platform: process.platform,
-  runtime: 'electron',
-})
+  runtime: "electron",
+});

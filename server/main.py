@@ -10,6 +10,7 @@
 import base64
 import csv
 import io
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,7 +24,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as DBSession
 
-from server.ai_engine import analyze_task_or_fallback, get_feedback_or_fallback
+from server.ai_engine import (
+    OGE_AGENT_SPEC_VERSION,
+    analyze_task_structured_or_fallback,
+    extract_catalog_problem_id_or_fallback,
+    get_feedback_or_fallback,
+)
 from server.code_runner import run_python_code
 from server.lesson_mode import (
     create_lesson_from_blueprint,
@@ -53,7 +59,7 @@ from server.models import (
     Task,
     engine,
 )
-from shared.config import class_display_code, SESSION_DURATION_SECONDS
+from shared.config import TASK_SOURCE_PREFIX, class_display_code, SESSION_DURATION_SECONDS
 
 # A student is considered online if their last_seen is within this window.
 _ONLINE_THRESHOLD_SECONDS = 90
@@ -168,6 +174,19 @@ class TaskUploadRequest(BaseModel):
     solution_code: str = ""
 
 
+class TaskBatchItemRequest(BaseModel):
+    image_b64: str
+    task_type: str = ""
+
+
+class TaskBatchRequest(BaseModel):
+    """Several screenshots at once; titles are {A|B|C}<id> from vision + catalog source."""
+
+    source: str = Field(..., description="reshu_oge | kege | fipi")
+    items: list[TaskBatchItemRequest] = Field(..., min_length=1, max_length=50)
+    solution_code: str = ""
+
+
 class SessionConfigRequest(BaseModel):
     duration_seconds: int
 
@@ -248,23 +267,45 @@ class CodeRunRequest(BaseModel):
 # Background tasks
 # ---------------------------------------------------------------------------
 
-def _analyze_and_save_task(task_id: int, image_bytes: bytes, solution_code: str) -> None:
-    """Calls the AI engine with the task image + solution and saves the analysis.
+def _analyze_and_save_task(task_id: int, image_bytes: bytes, solution_code: str, task_type: str) -> None:
+    """Calls Gemini once: teacher_summary for feedback prompts + JSON spec for a future agent.
 
     Runs after POST /tasks already responded so the teacher gets an instant
     "Загружено" confirmation. Uses its own DB session (request session is closed).
     """
-    # [AI-INTERACTION] Multimodal Gemini call — result written to tasks.ai_analysis.
-    analysis = analyze_task_or_fallback(image_bytes, solution_code)
+    # [AI-INTERACTION] Multimodal Gemini — tasks.ai_analysis + tasks.task_spec_*.
+    outcome = analyze_task_structured_or_fallback(image_bytes, solution_code, task_type)
 
     db = SessionLocal()
     try:
         task = db.query(Task).filter(Task.id == task_id).first()
         if task:
-            task.ai_analysis = analysis
+            task.ai_analysis = outcome.teacher_summary
+            task.task_spec_status = outcome.spec_status
+            task.task_spec_error = outcome.spec_error
+            if outcome.spec_status == "ok" and outcome.spec_json:
+                task.task_spec_json = outcome.spec_json
+                task.task_spec_version = OGE_AGENT_SPEC_VERSION
+            else:
+                task.task_spec_json = None
+                task.task_spec_version = None
             db.commit()
     finally:
         db.close()
+
+
+def _catalog_title_suffix(extracted: str | None, source: str, task_id: int) -> str:
+    """Builds the non-prefix part of a batch task title (digits for ОГЭ/КЕГЭ, compact for ФИПИ)."""
+    if extracted:
+        s = str(extracted).strip()
+        if source in ("reshu_oge", "kege"):
+            digits = "".join(c for c in s if c.isdigit())
+            if digits:
+                return digits
+        compact = "".join(c for c in s if c.isalnum())
+        if compact:
+            return compact[:24]
+    return f"u{task_id}"
 
 
 def _generate_and_save_feedback(
@@ -607,6 +648,13 @@ def create_lesson_run(payload: LessonRunCreateRequest, db: DBSession = Depends(g
     return {"run": serialize_run(run), "lesson": serialize_run_lesson(run)}
 
 
+@app.get("/lesson-runs")
+def list_lesson_runs(db: DBSession = Depends(get_db)):
+    """Returns all lesson runs ordered by most recent first."""
+    runs = db.query(LessonRun).order_by(LessonRun.id.desc()).all()
+    return [serialize_run(run) for run in runs]
+
+
 @app.get("/lesson-runs/{lesson_run_id}")
 def get_lesson_run(lesson_run_id: int, db: DBSession = Depends(get_db)):
     """Returns the current classroom state plus the static lesson content."""
@@ -889,6 +937,15 @@ def lesson_mode_student():
     return FileResponse(page_path)
 
 
+@app.get("/lesson-mode/stats")
+def lesson_mode_stats():
+    """Serves the statistics page for teacher overview and student self-view."""
+    page_path = _LESSON_MODE_STATIC_DIR / "stats.html"
+    if not page_path.exists():
+        raise HTTPException(status_code=404, detail="Stats page is not built yet")
+    return FileResponse(page_path)
+
+
 # ---------------------------------------------------------------------------
 # Task endpoints
 # ---------------------------------------------------------------------------
@@ -910,6 +967,7 @@ def create_task(
         task_type=payload.task_type,
         image_data=image_bytes,
         solution_code=payload.solution_code,
+        task_spec_status="pending",
     )
     db.add(task)
     db.commit()
@@ -921,9 +979,67 @@ def create_task(
         task_id=task.id,
         image_bytes=image_bytes,
         solution_code=payload.solution_code,
+        task_type=payload.task_type or "",
     )
 
     return {"task_id": task.id, "status": "uploaded"}
+
+
+@app.post("/tasks/batch", status_code=201)
+def create_tasks_batch(
+    payload: TaskBatchRequest,
+    background_tasks: BackgroundTasks,
+    db: DBSession = Depends(get_db),
+):
+    """Imports several task screenshots; titles are A/B/C + id from the image (Gemini vision)."""
+    if payload.source not in TASK_SOURCE_PREFIX:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid source {payload.source!r}; expected one of {sorted(TASK_SOURCE_PREFIX)}",
+        )
+    prefix = TASK_SOURCE_PREFIX[payload.source]
+    created: list[dict] = []
+
+    for item in payload.items:
+        try:
+            image_bytes = base64.b64decode(item.image_b64)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid base64 in one of the images")
+
+        extracted_raw = extract_catalog_problem_id_or_fallback(image_bytes, payload.source)
+
+        task = Task(
+            title=f"{prefix}import",
+            task_type=item.task_type,
+            image_data=image_bytes,
+            solution_code=payload.solution_code,
+            task_spec_status="pending",
+            task_source=payload.source,
+            source_external_id=str(extracted_raw).strip() if extracted_raw else None,
+        )
+        db.add(task)
+        db.flush()
+        suffix = _catalog_title_suffix(extracted_raw, payload.source, task.id)
+        task.title = f"{prefix}{suffix}"
+        db.commit()
+        db.refresh(task)
+
+        background_tasks.add_task(
+            _analyze_and_save_task,
+            task_id=task.id,
+            image_bytes=image_bytes,
+            solution_code=payload.solution_code,
+            task_type=item.task_type or "",
+        )
+        created.append(
+            {
+                "task_id": task.id,
+                "title": task.title,
+                "extracted_id": str(extracted_raw).strip() if extracted_raw else None,
+            }
+        )
+
+    return {"status": "uploaded", "count": len(created), "tasks": created}
 
 
 @app.get("/tasks")
@@ -936,9 +1052,34 @@ def list_tasks(db: DBSession = Depends(get_db)):
             "title": t.title,
             "task_type": t.task_type,
             "analysis_ready": t.ai_analysis is not None,
+            "spec_ready": (t.task_spec_status or "") == "ok",
+            "spec_status": t.task_spec_status or "pending",
+            "task_source": t.task_source,
+            "source_external_id": t.source_external_id,
         }
         for t in tasks
     ]
+
+
+@app.get("/tasks/{task_id}/spec")
+def get_task_spec(task_id: int, db: DBSession = Depends(get_db)):
+    """Returns the parsed agent spec JSON when structured ingest succeeded."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.task_spec_status != "ok" or not task.task_spec_json:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "message": "Spec not available",
+                "spec_status": task.task_spec_status,
+                "error": task.task_spec_error,
+            },
+        )
+    try:
+        return json.loads(task.task_spec_json)
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=500, detail="Stored spec is not valid JSON")
 
 
 @app.get("/tasks/{task_id}/image")

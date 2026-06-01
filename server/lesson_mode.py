@@ -459,6 +459,11 @@ def serialize_run(run: LessonRun) -> dict[str, Any]:
         run.participants,
         key=lambda item: ((item.session.student.class_name if item.session and item.session.student else ""), item.id),
     )
+    # Cheap aggregates from the frozen lesson snapshot so list views (e.g. the stats page)
+    # can compute completion % without fetching every run's full scene tree.
+    lesson_payload = serialize_run_lesson(run)
+    scenes = lesson_payload.get("scenes", []) or []
+    total_widgets = sum(len(scene.get("widgets", []) or []) for scene in scenes)
     return {
         "id": run.id,
         "lesson_id": run.lesson_id,
@@ -467,6 +472,8 @@ def serialize_run(run: LessonRun) -> dict[str, Any]:
         "status": run.status,
         "current_scene_index": run.current_scene_index,
         "highest_unlocked_scene_index": run.highest_unlocked_scene_index,
+        "scene_count": len(scenes),
+        "total_widgets": total_widgets,
         "teacher_state": load_json(run.teacher_state_json, {}),
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "ended_at": run.ended_at.isoformat() if run.ended_at else None,

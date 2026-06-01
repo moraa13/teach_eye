@@ -1,27 +1,48 @@
-import './App.css'
-import { useEffect } from 'react'
-import { TeacherBoardScreen } from './TeacherBoardScreen'
-import { TeacherControlScreen } from './TeacherControlScreen'
-import { StudentScreen } from './StudentScreen'
-import { StudentLauncherScreen } from './StudentLauncherScreen'
-import { StandaloneSurfaceBoundary } from './StandaloneSurfaceBoundary'
-import { useDesktopAppState } from './useDesktopAppState'
+import "./App.css";
+import { useEffect } from "react";
+import { TeacherBoardScreen } from "./TeacherBoardScreen";
+import { TeacherControlScreen } from "./TeacherControlScreen";
+import { StudentScreen } from "./StudentScreen";
+import { StudentLauncherScreen } from "./StudentLauncherScreen";
+import { StandaloneSurfaceBoundary } from "./StandaloneSurfaceBoundary";
+import { teachEyeDebugIngest } from "./teachEyeDebug";
+import { useDesktopAppState } from "./useDesktopAppState";
 
 function App() {
-  const { shell, api, teacher, student } = useDesktopAppState()
+  const { shell, api, teacher, student } = useDesktopAppState();
 
   useEffect(() => {
     // #region agent log
-    fetch('http://127.0.0.1:7711/ingest/ea4dba9c-75d7-4a3b-928e-7c8b2a9adba1',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'d405cf'},body:JSON.stringify({sessionId:'d405cf',runId:'pre-fix',hypothesisId:'H2',location:'App.tsx:12',message:'app_route_resolved',data:{windowKind:shell.windowKind,role:shell.role,currentLessonLabel:shell.currentLessonLabel,teacherMode:teacher.teacherWorkspaceMode,sceneCount:teacher.teacherSceneList.length},timestamp:Date.now()})}).catch(()=>{});
+    teachEyeDebugIngest({
+      sessionId: "d405cf",
+      runId: "pre-fix",
+      hypothesisId: "H2",
+      location: "App.tsx:12",
+      message: "app_route_resolved",
+      data: {
+        windowKind: shell.windowKind,
+        role: shell.role,
+        currentLessonLabel: shell.currentLessonLabel,
+        teacherMode: teacher.teacherWorkspaceMode,
+        sceneCount: teacher.teacherSceneList.length,
+      },
+      timestamp: Date.now(),
+    });
     // #endregion
-  }, [shell.currentLessonLabel, shell.role, shell.windowKind, teacher.teacherSceneList.length, teacher.teacherWorkspaceMode])
+  }, [
+    shell.currentLessonLabel,
+    shell.role,
+    shell.windowKind,
+    teacher.teacherSceneList.length,
+    teacher.teacherWorkspaceMode,
+  ]);
 
   const teacherBoardScreen = (
     <StandaloneSurfaceBoundary
       title="Teacher Board surface crashed"
       details={
         <>
-          <strong>Урок:</strong> {shell.currentLessonLabel || 'не выбран'}
+          <strong>Урок:</strong> {shell.currentLessonLabel || "не выбран"}
           <br />
           <strong>Режим:</strong> {teacher.teacherWorkspaceMode}
           <br />
@@ -47,7 +68,8 @@ function App() {
         currentTeacherScene={teacher.currentTeacherScene}
         teacherLesson={teacher.teacherLesson}
         projectedInspection={
-          teacher.projectedSessionId && teacher.selectedInspection?.participant.session_id === teacher.projectedSessionId
+          teacher.projectedSessionId &&
+          teacher.selectedInspection?.participant.session_id === teacher.projectedSessionId
             ? teacher.selectedInspection
             : null
         }
@@ -61,7 +83,7 @@ function App() {
         onCreateStarterBoardLesson={() => void teacher.createStarterBoardLesson()}
       />
     </StandaloneSurfaceBoundary>
-  )
+  );
 
   const teacherControlScreen = (
     <TeacherControlScreen
@@ -84,27 +106,29 @@ function App() {
       onOpenBoardEditor={teacher.openBoardEditor}
       onStartTeacherRun={() => void teacher.startTeacherRun()}
       onOpenTeacherScene={(sceneIndex) =>
-        teacher.teacherWorkspaceMode === 'editor'
+        teacher.teacherWorkspaceMode === "editor"
           ? teacher.setEditorSceneIndex(sceneIndex ?? teacher.editorSceneIndex)
           : void teacher.openTeacherScene(sceneIndex)
       }
       selectedSessionId={teacher.selectedSessionId}
       projectedSessionId={teacher.projectedSessionId}
       selectedInspection={teacher.selectedInspection}
-      onInspectStudent={(sessionId, showStatus) => void teacher.inspectStudent(sessionId, showStatus)}
+      onInspectStudent={(sessionId, showStatus) =>
+        void teacher.inspectStudent(sessionId, showStatus)
+      }
       onAwardStar={(sessionId) => void teacher.awardStar(sessionId)}
       onToggleProjection={teacher.toggleProjectedStudent}
     />
-  )
+  );
 
   const studentScreen = (
     <StandaloneSurfaceBoundary
       title="Student surface crashed"
       details={
         <>
-          <strong>Урок:</strong> {student.studentRun ? `#${student.studentRun.id}` : 'не подключен'}
+          <strong>Урок:</strong> {student.studentRun ? `#${student.studentRun.id}` : "не подключен"}
           <br />
-          <strong>Сцена:</strong> {student.studentCurrentScene?.title || 'не выбрана'}
+          <strong>Сцена:</strong> {student.studentCurrentScene?.title || "не выбрана"}
           <br />
           <strong>Ученик:</strong> {student.studentParticipant?.student_name || student.studentName}
         </>
@@ -136,18 +160,18 @@ function App() {
         widgetCallbacks={student.widgetCallbacks}
       />
     </StandaloneSurfaceBoundary>
-  )
+  );
 
-  if (shell.windowKind === 'teacher-board') {
-    return <main className="workspace workspace-standalone">{teacherBoardScreen}</main>
+  if (shell.windowKind === "teacher-board") {
+    return <main className="workspace workspace-standalone">{teacherBoardScreen}</main>;
   }
 
-  if (shell.windowKind === 'teacher-control') {
-    return <main className="workspace workspace-standalone">{teacherControlScreen}</main>
+  if (shell.windowKind === "teacher-control") {
+    return <main className="workspace workspace-standalone">{teacherControlScreen}</main>;
   }
 
-  if (shell.windowKind === 'student') {
-    return <main className="workspace workspace-standalone">{studentScreen}</main>
+  if (shell.windowKind === "student") {
+    return <main className="workspace workspace-standalone">{studentScreen}</main>;
   }
 
   return (
@@ -156,14 +180,23 @@ function App() {
         <div>
           <div className="desktop-badge">Teacher board desktop</div>
           <div className="brand">TeachEye Board</div>
-          <div className="brand-subtitle">Главный launcher и data hub: здесь живут API, история, стата и кнопки открытия отдельных окон.</div>
+          <div className="brand-subtitle">
+            Главный launcher и data hub: здесь живут API, история, стата и кнопки открытия отдельных
+            окон.
+          </div>
         </div>
 
         <div className="role-switch">
-          <button className={shell.role === 'teacher' ? 'active' : ''} onClick={() => shell.setRole('teacher')}>
+          <button
+            className={shell.role === "teacher" ? "active" : ""}
+            onClick={() => shell.setRole("teacher")}
+          >
             Учитель
           </button>
-          <button className={shell.role === 'student' ? 'active' : ''} onClick={() => shell.setRole('student')}>
+          <button
+            className={shell.role === "student" ? "active" : ""}
+            onClick={() => shell.setRole("student")}
+          >
             Ученик
           </button>
         </div>
@@ -175,23 +208,25 @@ function App() {
           <div className="sidebar-stat-list">
             <div className="sidebar-stat">
               <span>Режим</span>
-              <strong>{shell.role === 'teacher' ? 'Учитель' : 'Ученик'}</strong>
+              <strong>{shell.role === "teacher" ? "Учитель" : "Ученик"}</strong>
             </div>
             <div className="sidebar-stat">
               <span>Backend</span>
-              <strong>{shell.statusKind === 'ok' ? 'на связи' : 'недоступен'}</strong>
+              <strong>{shell.statusKind === "ok" ? "на связи" : "недоступен"}</strong>
             </div>
             <div className="sidebar-stat">
               <span>Выбранный урок</span>
-              <strong>{shell.currentLessonLabel || 'не выбран'}</strong>
+              <strong>{shell.currentLessonLabel || "не выбран"}</strong>
             </div>
             <div className="sidebar-stat">
               <span>Активный запуск</span>
-              <strong>{teacher.teacherRun ? `урок #${teacher.teacherRun.id}` : 'еще не запущен'}</strong>
+              <strong>
+                {teacher.teacherRun ? `урок #${teacher.teacherRun.id}` : "еще не запущен"}
+              </strong>
             </div>
             <div className="sidebar-stat">
               <span>Показ на доске</span>
-              <strong>{shell.projectedStudentName || 'никого'}</strong>
+              <strong>{shell.projectedStudentName || "никого"}</strong>
             </div>
           </div>
         </div>
@@ -200,7 +235,10 @@ function App() {
           <div className="card-title">Подключение к API</div>
           <label className="field">
             <span>Адрес backend</span>
-            <input value={api.apiBaseInput} onChange={(event) => api.setApiBaseInput(event.target.value)} />
+            <input
+              value={api.apiBaseInput}
+              onChange={(event) => api.setApiBaseInput(event.target.value)}
+            />
           </label>
           <div className="card-actions">
             <button onClick={() => void api.applyApiBase()}>Сохранить и проверить</button>
@@ -217,7 +255,9 @@ function App() {
             </button>
           </div>
           <div className="info-text">Текущий адрес: {api.apiBase}</div>
-          <div className="info-text">Для локального сервера обычно нужен `http://127.0.0.1:8000`.</div>
+          <div className="info-text">
+            Для локального сервера обычно нужен `http://127.0.0.1:8000`.
+          </div>
         </div>
 
         <div className="sidebar-panel">
@@ -226,23 +266,33 @@ function App() {
             <button className="ghost" onClick={teacher.openBoardEditor}>
               Board window
             </button>
-            <button className="ghost" onClick={() => void api.openSurfaceWindow('teacher', 'control')}>
+            <button
+              className="ghost"
+              onClick={() => void api.openSurfaceWindow("teacher", "control")}
+            >
               Control window
             </button>
-            <button className="ghost" onClick={() => void api.openSurfaceWindow('student', 'student')}>
+            <button
+              className="ghost"
+              onClick={() => void api.openSurfaceWindow("student", "student")}
+            >
               Student window
             </button>
           </div>
-          <div className="info-text">Каждое окно открывается отдельно и подхватывает surface через Tauri label + query params.</div>
+          <div className="info-text">
+            Каждое окно открывается отдельно и подхватывает surface через Tauri label + query
+            params.
+          </div>
         </div>
 
         <div className="sidebar-note">
-          Если видишь `Failed to fetch`, это почти всегда значит, что backend не запущен или приложение смотрит не на тот адрес API. После смены адреса нажми `Сохранить и проверить`.
+          Если видишь `Failed to fetch`, это почти всегда значит, что backend не запущен или
+          приложение смотрит не на тот адрес API. После смены адреса нажми `Сохранить и проверить`.
         </div>
       </aside>
 
       <main className="workspace">
-        {shell.role === 'teacher' ? (
+        {shell.role === "teacher" ? (
           teacherControlScreen
         ) : (
           <StudentLauncherScreen
@@ -255,12 +305,12 @@ function App() {
             onChangeStudentClassName={student.setStudentClassName}
             onChangeStudentName={student.setStudentName}
             onLoginAndOpen={() => void student.loginAndOpenStudentWindow()}
-            onOpenStudentWindow={() => void api.openSurfaceWindow('student', 'student')}
+            onOpenStudentWindow={() => void api.openSurfaceWindow("student", "student")}
           />
         )}
       </main>
     </div>
-  )
+  );
 }
 
-export default App
+export default App;

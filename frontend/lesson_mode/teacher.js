@@ -6,6 +6,7 @@ import {
 } from "./widget_runtime.js";
 
 const CURRENT_RUN_STORAGE_KEY = "teachereye.lessonMode.currentRunId";
+const POLL_MS = 3500;
 
 const state = {
   lessons: [],
@@ -18,6 +19,8 @@ const state = {
   selectedInspection: null,
   projectedSessionId: null,
 };
+
+let lastSyncSnapshot = null;
 
 const els = {
   status: document.getElementById("global-status"),
@@ -215,8 +218,161 @@ async function ensureDemoLesson() {
   await loadLessons(true);
 }
 
+function buildSyncSnapshot(run, lesson, inspection) {
+  if (!run || !lesson) return null;
+  return JSON.stringify({
+    run: {
+      id: run.id,
+      current_scene_index: run.current_scene_index,
+      highest_unlocked_scene_index: run.highest_unlocked_scene_index,
+      class_name: run.class_name,
+      participants: (run.participants || []).map((participant) => ({
+        session_id: participant.session_id,
+        student_name: participant.student_name,
+        class_name: participant.class_name,
+        current_scene_index: participant.current_scene_index,
+        stars_tenths: participant.stars_tenths,
+        activity_points: participant.activity_points,
+        preview: participant.preview,
+        progress: participant.progress,
+      })),
+    },
+    lessonSceneIds: lesson.scenes.map((scene) => scene.id),
+    inspection: inspection
+      ? {
+          session_id: inspection.participant?.session_id,
+          participant: inspection.participant,
+          scene_id: inspection.scene?.id,
+          code_runs: inspection.code_runs,
+        }
+      : null,
+    projectedSessionId: state.projectedSessionId,
+    selectedSessionId: state.selectedSessionId,
+  });
+}
+
+function tileSignature(participant) {
+  return JSON.stringify({
+    scene: participant.current_scene_index,
+    stars: participant.stars_tenths,
+    activity: participant.activity_points,
+    preview: participant.preview,
+    name: participant.student_name,
+    class_name: participant.class_name,
+  });
+}
+
+function renderStudentTileHtml(participant, sceneChanged) {
+  const preview = participant.preview || {};
+  const previewLines = [
+    preview.summary || `Сцена ${participant.current_scene_index + 1}`,
+    preview.metric ? `Метрика: ${preview.metric}` : "",
+    preview.value ? `Значение: ${preview.value}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return `
+    <div class="student-tile${sceneChanged ? " scene-float-in delay-1" : ""}" data-session-id="${participant.session_id}">
+      <div class="name">${escapeHtml(participant.student_name || "Без имени")}</div>
+      <div class="muted">${escapeHtml(participant.class_name || "")}</div>
+      <div class="tag-row">
+        <span class="tag">сцена ${participant.current_scene_index + 1}</span>
+        <span class="tag">${formatStars(participant.stars_tenths)} звезды</span>
+        <span class="tag">${participant.activity_points} активность</span>
+      </div>
+      <div class="preview">${escapeHtml(previewLines || "Превью пока нет")}</div>
+      <div class="row">
+        <button class="secondary-btn inspect-student-btn" data-session-id="${participant.session_id}">Открыть</button>
+        <button class="secondary-btn award-star-btn" data-session-id="${participant.session_id}">+0.1 звезды</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderSceneChipsFull(run, lesson) {
+  els.teacherScenes.innerHTML = lesson.scenes
+    .map((sceneItem, index) => {
+      const classes = ["scene-chip"];
+      if (index === run.current_scene_index) classes.push("current");
+      if (index > run.highest_unlocked_scene_index) classes.push("locked");
+      return `<button class="${classes.join(" ")}" data-scene-index="${index}">${index + 1}. ${escapeHtml(
+        sceneItem.title
+      )}</button>`;
+    })
+    .join("");
+}
+
+function updateSceneChips(run, lesson) {
+  const buttons = els.teacherScenes.querySelectorAll("button[data-scene-index]");
+  if (buttons.length !== lesson.scenes.length) {
+    renderSceneChipsFull(run, lesson);
+    return;
+  }
+  buttons.forEach((button) => {
+    const index = Number(button.dataset.sceneIndex);
+    button.classList.toggle("current", index === run.current_scene_index);
+    button.classList.toggle("locked", index > run.highest_unlocked_scene_index);
+  });
+}
+
+function updateStudentTiles(participants, sceneChanged) {
+  const container = els.teacherStudentTiles;
+
+  if (!participants.length) {
+    if (!container.querySelector(".empty-state")) {
+      container.innerHTML = `<div class="empty-state">Пока никто не подключился к этому уроку.</div>`;
+    }
+    return;
+  }
+
+  container.querySelector(".empty-state")?.remove();
+
+  const existing = new Map(
+    [...container.querySelectorAll(".student-tile[data-session-id]")].map((element) => [
+      Number(element.dataset.sessionId),
+      element,
+    ])
+  );
+
+  const orderedNodes = [];
+
+  for (const participant of participants) {
+    const sessionId = participant.session_id;
+    const signature = tileSignature(participant);
+    let tile = existing.get(sessionId);
+
+    if (tile && tile.dataset.sig === signature) {
+      orderedNodes.push(tile);
+      existing.delete(sessionId);
+      continue;
+    }
+
+    const wrapper = document.createElement("div");
+    wrapper.innerHTML = renderStudentTileHtml(participant, sceneChanged).trim();
+    tile = wrapper.firstElementChild;
+    tile.dataset.sig = signature;
+    orderedNodes.push(tile);
+
+    const staleTile = existing.get(sessionId);
+    if (staleTile) {
+      staleTile.remove();
+      existing.delete(sessionId);
+    }
+  }
+
+  existing.forEach((element) => element.remove());
+
+  orderedNodes.forEach((node, index) => {
+    const current = container.children[index];
+    if (current !== node) {
+      container.insertBefore(node, current || null);
+    }
+  });
+}
+
 function renderRun() {
   if (!state.run || !state.lesson) {
+    lastSyncSnapshot = null;
     els.teacherRunMeta.textContent = "Активного урока нет";
     els.teacherScenes.innerHTML = "";
     els.teacherCurrentScene.innerHTML = "Сначала запусти урок, и здесь появится текущая сцена.";
@@ -233,16 +389,7 @@ function renderRun() {
   const participants = run.participants || [];
 
   els.teacherRunMeta.textContent = `Урок #${run.id} • класс ${run.class_name || "?"}`;
-  els.teacherScenes.innerHTML = lesson.scenes
-    .map((sceneItem, index) => {
-      const classes = ["scene-chip"];
-      if (index === run.current_scene_index) classes.push("current");
-      if (index > run.highest_unlocked_scene_index) classes.push("locked");
-      return `<button class="${classes.join(" ")}" data-scene-index="${index}">${index + 1}. ${escapeHtml(
-        sceneItem.title
-      )}</button>`;
-    })
-    .join("");
+  updateSceneChips(run, lesson);
 
   els.teacherCurrentScene.innerHTML = renderBoardRuntime(
     scene,
@@ -253,38 +400,10 @@ function renderRun() {
     currentProjectedInspection()
   );
   els.teacherStudentCount.textContent = `${participants.length} учеников`;
-  els.teacherStudentTiles.innerHTML = participants.length
-    ? participants
-        .map((participant) => {
-          const preview = participant.preview || {};
-          const previewLines = [
-            preview.summary || `Сцена ${participant.current_scene_index + 1}`,
-            preview.metric ? `Метрика: ${preview.metric}` : "",
-            preview.value ? `Значение: ${preview.value}` : "",
-          ]
-            .filter(Boolean)
-            .join("\n");
-          return `
-            <div class="student-tile${sceneChanged ? " scene-float-in delay-1" : ""}">
-              <div class="name">${escapeHtml(participant.student_name || "Без имени")}</div>
-              <div class="muted">${escapeHtml(participant.class_name || "")}</div>
-              <div class="tag-row">
-                <span class="tag">сцена ${participant.current_scene_index + 1}</span>
-                <span class="tag">${formatStars(participant.stars_tenths)} звезды</span>
-                <span class="tag">${participant.activity_points} активность</span>
-              </div>
-              <div class="preview">${escapeHtml(previewLines || "Превью пока нет")}</div>
-              <div class="row">
-                <button class="secondary-btn inspect-student-btn" data-session-id="${participant.session_id}">Открыть</button>
-                <button class="secondary-btn award-star-btn" data-session-id="${participant.session_id}">+0.1 звезды</button>
-              </div>
-            </div>
-          `;
-        })
-        .join("")
-    : `<div class="empty-state">Пока никто не подключился к этому уроку.</div>`;
+  updateStudentTiles(participants, sceneChanged);
   renderInspectionPanel();
   state.lastSceneId = scene?.id || null;
+  lastSyncSnapshot = buildSyncSnapshot(state.run, state.lesson, state.selectedInspection);
 }
 
 async function startRun() {
@@ -301,26 +420,35 @@ async function startRun() {
   state.runId = response.run.id;
   state.run = response.run;
   state.lesson = response.lesson;
+  lastSyncSnapshot = null;
   localStorage.setItem(CURRENT_RUN_STORAGE_KEY, String(response.run.id));
   renderRun();
 }
 
-async function syncRun() {
+async function syncRun(options = {}) {
   if (!state.runId) return;
   const response = await api(`/lesson-runs/${state.runId}`);
-  state.run = response.run;
-  state.lesson = response.lesson;
+
+  let inspection = null;
   if (state.selectedSessionId) {
     try {
-      state.selectedInspection = await api(
-        `/lesson-runs/${state.runId}/participants/${state.selectedSessionId}/inspect`
-      );
+      inspection = await api(`/lesson-runs/${state.runId}/participants/${state.selectedSessionId}/inspect`);
     } catch {
-      state.selectedInspection = null;
+      inspection = null;
       state.selectedSessionId = null;
       state.projectedSessionId = null;
     }
   }
+
+  const snapshot = buildSyncSnapshot(response.run, response.lesson, inspection);
+  if (!options.force && snapshot === lastSyncSnapshot) {
+    return;
+  }
+
+  state.run = response.run;
+  state.lesson = response.lesson;
+  state.selectedInspection = inspection;
+  lastSyncSnapshot = snapshot;
   renderRun();
 }
 
@@ -351,12 +479,13 @@ async function awardStar(sessionId) {
 function installPolling() {
   clearInterval(state.pollTimer);
   state.pollTimer = setInterval(async () => {
+    if (document.hidden) return;
     try {
       await syncRun();
     } catch {
       // Silent poll loop is enough for the prototype.
     }
-  }, 2000);
+  }, POLL_MS);
 }
 
 function bindEvents() {
@@ -399,7 +528,7 @@ function bindEvents() {
 
   document.getElementById("teacher-refresh-btn").addEventListener("click", async () => {
     try {
-      await syncRun();
+      await syncRun({ force: true });
       setStatus("Панель учителя обновлена", "ok");
     } catch (error) {
       setStatus(error.message, "bad");

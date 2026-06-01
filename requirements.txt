@@ -7,3 +7,4 @@ pystray
 Pillow
 requests
 google-generativeai
+windnd

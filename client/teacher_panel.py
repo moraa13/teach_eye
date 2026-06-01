@@ -12,6 +12,7 @@ Usage (run from the project root while the server is running):
 
 import base64
 import io
+import os
 import sys
 import threading
 from tkinter import filedialog
@@ -57,7 +58,14 @@ def _require_password(app_name: str) -> None:
         msg.mainloop()
         sys.exit(1)
 
-_TASK_TYPES = ["EGE_17", "EGE_19", "EGE_24", "EGE_25", "EGE_26", "Другое"]
+_TASK_TYPES = (
+    [f"OGE_T{i}" for i in range(1, 17)]
+    + ["OGE_Другое", "EGE_17", "EGE_19", "EGE_24", "EGE_25", "EGE_26", "Другое"]
+)
+_BATCH_SOURCES = ["reshu_oge", "kege", "fipi"]
+_BATCH_SOURCE_HINTS = (
+    "Решу ОГЭ и аналоги: префикс A\nКЕГЭ / ЕГЭ-каталоги: префикс B\nФИПИ / кодификатор: префикс C"
+)
 _DURATION_OPTIONS = [20, 25, 30, 35, 40, 45, 50, 60]  # minutes
 _PREVIEW_MAX_W = 560
 _PREVIEW_MAX_H = 260
@@ -67,18 +75,20 @@ class TeacherPanel(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Teacher's Eye — Панель учителя")
-        self.geometry("820x920")
-        self.minsize(700, 780)
+        self.geometry("900x1080")
+        self.minsize(760, 860)
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
         self._pasted_image: Image.Image | None = None
         self._preview_photo: ImageTk.PhotoImage | None = None
+        self._batch_queue: list[str] = []
 
         self._build_ui()
 
         # Ctrl+V works anywhere in the window, not just the paste zone.
         self.bind("<Control-v>", self._on_paste)
+        self.after(200, self._setup_drop_target)
 
         # Load the task bank as soon as the window opens.
         threading.Thread(target=self._refresh_task_list, daemon=True).start()
@@ -175,7 +185,7 @@ class TeacherPanel(ctk.CTk):
         self._title_entry = ctk.CTkEntry(inner, placeholder_text="Например: Задание 17 — Рекурсия")
         self._title_entry.pack(fill="x", pady=(4, 10))
 
-        ctk.CTkLabel(inner, text="Тип задания (ЕГЭ)", anchor="w").pack(fill="x")
+        ctk.CTkLabel(inner, text="Тип задания (ОГЭ / ЕГЭ)", anchor="w").pack(fill="x")
         self._type_var = ctk.StringVar(value=_TASK_TYPES[0])
         self._type_menu = ctk.CTkOptionMenu(inner, values=_TASK_TYPES, variable=self._type_var)
         self._type_menu.pack(anchor="w", pady=(4, 10))
@@ -199,7 +209,7 @@ class TeacherPanel(ctk.CTk):
 
         ctk.CTkLabel(
             hint_row,
-            text="Ctrl+V — вставить скриншот из буфера",
+            text="Ctrl+V, перетащите файл сюда или «Открыть файл»",
             text_color="gray",
             font=ctk.CTkFont(size=11),
         ).pack(side="left")
@@ -233,6 +243,92 @@ class TeacherPanel(ctk.CTk):
         self._status_label = ctk.CTkLabel(submit_row, text="", text_color="gray")
         self._status_label.pack(side="left", padx=14)
 
+        # ── Batch upload (several screenshots, auto title A/B/C + id) ─────
+        batch_frame = ctk.CTkFrame(upload_frame)
+        batch_frame.pack(fill="x", padx=0, pady=(10, 0))
+
+        ctk.CTkLabel(
+            batch_frame,
+            text="Пакетная загрузка (несколько скринов)",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).pack(anchor="w", padx=14, pady=(10, 4))
+
+        ctk.CTkLabel(
+            batch_frame,
+            text=_BATCH_SOURCE_HINTS,
+            text_color="gray",
+            font=ctk.CTkFont(size=11),
+            anchor="w",
+            justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 6))
+
+        batch_controls = ctk.CTkFrame(batch_frame, fg_color="transparent")
+        batch_controls.pack(fill="x", padx=14, pady=(0, 8))
+
+        ctk.CTkLabel(batch_controls, text="Источник / префикс", width=140, anchor="w").pack(
+            side="left", padx=(0, 8)
+        )
+        self._batch_source_var = ctk.StringVar(value=_BATCH_SOURCES[0])
+        ctk.CTkOptionMenu(
+            batch_controls,
+            values=_BATCH_SOURCES,
+            variable=self._batch_source_var,
+            width=160,
+        ).pack(side="left", padx=(0, 16))
+
+        ctk.CTkLabel(batch_controls, text="Тип задания", anchor="w").pack(side="left", padx=(0, 8))
+        self._batch_type_var = ctk.StringVar(value=_TASK_TYPES[0])
+        ctk.CTkOptionMenu(
+            batch_controls,
+            values=_TASK_TYPES,
+            variable=self._batch_type_var,
+            width=120,
+        ).pack(side="left", padx=(0, 12))
+
+        ctk.CTkButton(
+            batch_controls,
+            text="Добавить файлы…",
+            width=130,
+            command=self._on_batch_add_files,
+        ).pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            batch_controls,
+            text="Очистить очередь",
+            width=120,
+            fg_color="transparent",
+            border_width=1,
+            command=self._on_batch_clear,
+        ).pack(side="left", padx=(0, 6))
+
+        self._batch_queue_label = ctk.CTkLabel(
+            batch_frame,
+            text="В очереди: 0 файлов",
+            text_color="gray",
+            font=ctk.CTkFont(size=11),
+            anchor="w",
+        )
+        self._batch_queue_label.pack(fill="x", padx=14, pady=(0, 4))
+
+        self._batch_preview = ctk.CTkTextbox(batch_frame, height=64, wrap="none")
+        self._batch_preview.pack(fill="x", padx=14, pady=(0, 6))
+        self._batch_preview.insert("1.0", "(файлы не выбраны)")
+        self._batch_preview.configure(state="disabled")
+
+        batch_submit_row = ctk.CTkFrame(batch_frame, fg_color="transparent")
+        batch_submit_row.pack(fill="x", padx=14, pady=(0, 12))
+
+        self._batch_submit_btn = ctk.CTkButton(
+            batch_submit_row,
+            text="Отправить пакет на сервер",
+            width=220,
+            command=self._on_batch_submit,
+        )
+        self._batch_submit_btn.pack(side="left")
+
+        self._batch_status = ctk.CTkLabel(batch_submit_row, text="", text_color="gray")
+        self._batch_status.pack(side="left", padx=12)
+
         # ── Task bank ─────────────────────────────────────────────────
         bank_frame = ctk.CTkFrame(wrapper)
         bank_frame.pack(fill="both", expand=True)
@@ -254,6 +350,14 @@ class TeacherPanel(ctk.CTk):
             border_width=1,
             command=lambda: threading.Thread(target=self._refresh_task_list, daemon=True).start(),
         ).pack(side="right")
+
+        ctk.CTkLabel(
+            bank_frame,
+            text="Индикаторы: 1-й — ИИ-анализ, 2-й — JSON-спека (🟢 🟡 🔴 ⚪)",
+            text_color="gray",
+            font=ctk.CTkFont(size=10),
+            anchor="w",
+        ).pack(fill="x", padx=14, pady=(0, 4))
 
         self._task_scroll = ctk.CTkScrollableFrame(bank_frame, fg_color="transparent")
         self._task_scroll.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -363,6 +467,44 @@ class TeacherPanel(ctk.CTk):
     # Paste logic
     # ------------------------------------------------------------------
 
+    def _setup_drop_target(self) -> None:
+        """Windows: accept drag-and-drop image files onto the main window."""
+        if sys.platform != "win32":
+            return
+        try:
+            import windnd
+        except ImportError:
+            return
+
+        def dropped(files):
+            if not files:
+                return
+            raw = files[0]
+            path = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+
+            def apply():
+                self._set_task_image_from_path(path)
+
+            self.after(0, apply)
+
+        try:
+            windnd.hook_dropfiles(self, dropped)
+        except Exception:
+            pass
+
+    def _set_task_image_from_path(self, path: str) -> None:
+        """Loads an image from disk into the upload preview."""
+        try:
+            img = Image.open(path).convert("RGB")
+        except Exception as exc:
+            self._status_label.configure(
+                text=f"Не удалось открыть файл: {exc}", text_color="orange"
+            )
+            return
+        self._pasted_image = img
+        self._status_label.configure(text="", text_color="gray")
+        self._show_preview(self._pasted_image)
+
     def _on_open_file(self) -> None:
         """Opens a native file dialog to load a task screenshot from disk.
 
@@ -378,16 +520,7 @@ class TeacherPanel(ctk.CTk):
         )
         if not path:
             return  # Dialog cancelled — do nothing.
-        try:
-            img = Image.open(path).convert("RGB")
-        except Exception as exc:
-            self._status_label.configure(
-                text=f"Не удалось открыть файл: {exc}", text_color="orange"
-            )
-            return
-        self._pasted_image = img
-        self._status_label.configure(text="", text_color="gray")
-        self._show_preview(self._pasted_image)
+        self._set_task_image_from_path(path)
 
     def _on_paste(self, _event=None) -> None:
         """Grabs the current clipboard image and displays a preview."""
@@ -414,7 +547,7 @@ class TeacherPanel(ctk.CTk):
         self._canvas.create_text(
             _PREVIEW_MAX_W // 2,
             _PREVIEW_MAX_H // 2,
-            text="Нажмите  Ctrl + V  чтобы вставить скриншот задания",
+            text="Ctrl+V или перетащите файл — вставить скрин задания",
             fill="#666666",
             font=("Arial", 13),
             anchor="center",
@@ -443,7 +576,7 @@ class TeacherPanel(ctk.CTk):
             self._status_label.configure(text="Введите название задания.", text_color="orange")
             return
         if self._pasted_image is None:
-            self._status_label.configure(text="Вставьте скриншот задания (Ctrl+V).", text_color="orange")
+            self._status_label.configure(text="Добавьте скрин: Ctrl+V, drag-and-drop или файл.", text_color="orange")
             return
 
         self._submit_btn.configure(state="disabled", text="Отправка…")
@@ -492,6 +625,94 @@ class TeacherPanel(ctk.CTk):
         self._status_label.configure(text=f"Ошибка: {error}", text_color="red")
 
     # ------------------------------------------------------------------
+    # Batch upload
+    # ------------------------------------------------------------------
+
+    def _sync_batch_preview_text(self) -> None:
+        self._batch_queue_label.configure(text=f"В очереди: {len(self._batch_queue)} файлов")
+        self._batch_preview.configure(state="normal")
+        self._batch_preview.delete("1.0", "end")
+        if self._batch_queue:
+            lines = "\n".join(os.path.basename(p) for p in self._batch_queue[:15])
+            if len(self._batch_queue) > 15:
+                lines += f"\n… и ещё {len(self._batch_queue) - 15}"
+            self._batch_preview.insert("1.0", lines)
+        else:
+            self._batch_preview.insert("1.0", "(файлы не выбраны)")
+        self._batch_preview.configure(state="disabled")
+
+    def _on_batch_add_files(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Выберите скриншоты заданий",
+            filetypes=[
+                ("Изображения", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"),
+                ("Все файлы", "*.*"),
+            ],
+        )
+        if paths:
+            self._batch_queue.extend(paths)
+            self._sync_batch_preview_text()
+
+    def _on_batch_clear(self) -> None:
+        self._batch_queue.clear()
+        self._sync_batch_preview_text()
+        self._batch_status.configure(text="")
+
+    def _on_batch_submit(self) -> None:
+        if not self._batch_queue:
+            self._batch_status.configure(text="Сначала добавьте файлы в очередь.", text_color="orange")
+            return
+        self._batch_submit_btn.configure(state="disabled", text="Отправка…")
+        self._batch_status.configure(text="")
+        threading.Thread(target=self._do_batch_upload, daemon=True).start()
+
+    def _do_batch_upload(self) -> None:
+        source = self._batch_source_var.get()
+        task_type = self._batch_type_var.get()
+        items: list[dict] = []
+        queue_snapshot = list(self._batch_queue)
+        count = 0
+        try:
+            for path in queue_snapshot:
+                try:
+                    img = Image.open(path).convert("RGB")
+                except Exception as exc:
+                    raise RuntimeError(f"{os.path.basename(path)}: {exc}") from exc
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+                items.append({"image_b64": b64, "task_type": task_type})
+            resp = requests.post(
+                f"{SERVER_URL}/tasks/batch",
+                json={"source": source, "items": items, "solution_code": ""},
+                timeout=600,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            count = int(data.get("count", len(data.get("tasks", []))))
+        except Exception as exc:
+            err_msg = str(exc)
+
+            def fail() -> None:
+                self._batch_submit_btn.configure(state="normal", text="Отправить пакет на сервер")
+                self._batch_status.configure(text=f"Ошибка: {err_msg}", text_color="red")
+
+            self.after(0, fail)
+            return
+
+        def ok_done() -> None:
+            self._batch_submit_btn.configure(state="normal", text="Отправить пакет на сервер")
+            self._batch_queue.clear()
+            self._sync_batch_preview_text()
+            self._batch_status.configure(
+                text=f"Готово: загружено {count} заданий. ИИ и JSON — в фоне, обновите банк позже.",
+                text_color="#4caf50",
+            )
+            threading.Thread(target=self._refresh_task_list, daemon=True).start()
+
+        self.after(0, ok_done)
+
+    # ------------------------------------------------------------------
     # Task bank list
     # ------------------------------------------------------------------
 
@@ -535,9 +756,18 @@ class TeacherPanel(ctk.CTk):
         row.pack(fill="x", pady=3, padx=2)
 
         analysis_dot = "🟢" if task.get("analysis_ready") else "🟡"
+        spec_st = task.get("spec_status") or "pending"
+        if task.get("spec_ready"):
+            spec_dot = "🟢"
+        elif spec_st == "failed":
+            spec_dot = "🔴"
+        elif spec_st == "skipped":
+            spec_dot = "⚪"
+        else:
+            spec_dot = "🟡"
         ctk.CTkLabel(
             row,
-            text=f"{analysis_dot}  [{task['task_type']}]  {task['title']}",
+            text=f"{analysis_dot}  {spec_dot}  [{task['task_type']}]  {task['title']}",
             anchor="w",
             font=ctk.CTkFont(size=12),
         ).pack(side="left", padx=12, pady=8, fill="x", expand=True)

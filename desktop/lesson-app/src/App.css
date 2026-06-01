@@ -57,7 +57,10 @@
   padding: 10px 14px;
   cursor: pointer;
   font-weight: 700;
-  transition: transform 0.18s ease, opacity 0.18s ease, border-color 0.18s ease,
+  transition:
+    transform 0.18s ease,
+    opacity 0.18s ease,
+    border-color 0.18s ease,
     background-color 0.18s ease;
 }
 
@@ -116,7 +119,10 @@
   padding: 10px 14px;
   cursor: pointer;
   font-weight: 700;
-  transition: transform 0.18s ease, opacity 0.18s ease, border-color 0.18s ease,
+  transition:
+    transform 0.18s ease,
+    opacity 0.18s ease,
+    border-color 0.18s ease,
     background-color 0.18s ease;
 }
 
@@ -672,7 +678,7 @@
 .code-editor {
   min-height: 190px;
   resize: vertical;
-  font-family: 'Cascadia Code', 'Consolas', monospace;
+  font-family: "Cascadia Code", "Consolas", monospace;
 }
 
 .code-output {
@@ -910,7 +916,7 @@
 }
 
 .ordering-copy-code {
-  font-family: 'Cascadia Code', 'Consolas', monospace;
+  font-family: "Cascadia Code", "Consolas", monospace;
 }
 
 .ordering-actions {
@@ -1032,7 +1038,10 @@
   padding: 10px 14px;
   cursor: pointer;
   font-weight: 700;
-  transition: transform 0.18s ease, opacity 0.18s ease, border-color 0.18s ease,
+  transition:
+    transform 0.18s ease,
+    opacity 0.18s ease,
+    border-color 0.18s ease,
     background-color 0.18s ease;
 }
 
@@ -1199,7 +1208,9 @@
 }
 
 .teacher-editor-inline-form-scene {
-  grid-template-columns: minmax(220px, 0.8fr) minmax(300px, 1.3fr) repeat(2, minmax(120px, 0.4fr)) minmax(180px, 0.5fr);
+  grid-template-columns:
+    minmax(220px, 0.8fr) minmax(300px, 1.3fr) repeat(2, minmax(120px, 0.4fr))
+    minmax(180px, 0.5fr);
 }
 
 .teacher-editor-field-wide {
@@ -1337,8 +1348,7 @@
   min-height: 0;
   overflow: hidden;
   background:
-    radial-gradient(circle at top, rgba(118, 172, 255, 0.08), transparent 42%),
-    rgba(4, 8, 16, 0.86);
+    radial-gradient(circle at top, rgba(118, 172, 255, 0.08), transparent 42%), rgba(4, 8, 16, 0.86);
 }
 
 .teacher-editor-canvas-card-overlay {
@@ -1608,6 +1618,16 @@
   width: 100%;
 }
 
+.teacher-editor-hud-action-row.teacher-editor-hud-action-wrap {
+  flex-wrap: wrap;
+}
+
+.oge-bindings-preview {
+  font-size: 0.78rem;
+  line-height: 1.35;
+  margin-top: 4px;
+}
+
 .teacher-editor-hud-action-row .ghost {
   flex: 1;
   min-width: 0;
@@ -1646,7 +1666,9 @@
   line-height: 1.25;
 }
 
-.teacher-editor-shell .teacher-editor-floating-stack button:not(.teacher-editor-scene-chip):not(.teacher-editor-toolbar-button) {
+.teacher-editor-shell
+  .teacher-editor-floating-stack
+  button:not(.teacher-editor-scene-chip):not(.teacher-editor-toolbar-button) {
   min-height: 44px;
 }
 
@@ -1908,10 +1930,22 @@
   background: rgba(10, 16, 30, 0.42);
 }
 
-.student-scene-shell {
+.student-runtime-tldraw {
+  flex: 1;
+  min-height: min(72vh, 640px);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+}
+
+.lesson-tldraw-embed {
+  min-height: 420px;
+  display: flex;
+  flex-direction: column;
+}
+
+.lesson-tldraw-embed .teacher-tldraw-root {
+  flex: 1;
+  min-height: 380px;
 }
 
 .student-scene-meta {

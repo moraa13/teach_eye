@@ -2,15 +2,20 @@
 # Role: AI feedback and task-analysis engine for Teacher's Eye — wraps Gemini 1.5 Flash.
 # State: Session 4 — added analyze_task() for multimodal task pre-analysis; student feedback
 #        now receives the pre-computed task analysis as context for sharper hints.
+# State: structured multimodal ingest — single JSON spec for a future step agent + teacher_summary.
 # Why: Isolating all LLM logic here keeps server/main.py clean and makes it trivial to
 #      swap models or add prompt versioning without touching routing code.
 
 import io
+import json
+from dataclasses import dataclass
 
 import google.generativeai as genai
 from PIL import Image
 
 from shared.config import GEMINI_API_KEY
+
+OGE_AGENT_SPEC_VERSION = "oge_agent_spec_v1"
 
 # ---------------------------------------------------------------------------
 # Prompts
@@ -40,6 +45,32 @@ _ANALYSIS_PROMPT_TEMPLATE = """Ты — опытный учитель инфор
 
 Отвечай на русском языке. Будь конкретным и кратким."""
 
+_STRUCTURED_TASK_PROMPT_TEMPLATE = """Ты — опытный учитель информатики. По скриншоту условия задачи \
+и тексту решения учителя верни РОВНО ОДИН JSON-объект. Без текста до или после. Без markdown-блоков.
+
+Обязательные поля корня JSON:
+- "teacher_summary": строка на русском — для подсказок ученику: кратко суть задачи; ключевая идея верного решения; 3–5 типичных ошибок (без выдачи готового ответа на задачу).
+- "schema_version": строка — ровно "{schema_version}"
+- "exam_track": "OGE" | "EGE" | "Другое" — по контексту условия
+- "task_family": строка — скопируй дословно значение из блока «Тип с клиента» ниже
+- "stem": строка — полное условие своими словами, как на изображении (без чужого разбора «Решение»)
+- "question": строка — что просят получить в ответе
+- "answer_format": строка — например "строка", "целое_число", "последовательность_букв"
+- "requires_attachments": boolean — true если для решения нужны файлы на диске (архив, таблица, каталог), иначе false
+- "payload": объект — специфичные данные для алгоритма. Заполни по смыслу задачи; для задач про кодировку и размер в байтах можешь добавить числовые поля:
+  "encoding_bits_per_character" (число или null),
+  "size_delta_bytes" (число или null),
+  "quoted_fragments" (массив строк),
+  "list_items" (массив строк),
+  "notes" (строка, опционально).
+
+Правильное решение учителя (текст или код):
+{solution_code}
+
+Тип с клиента (положи дословно в task_family):
+{task_family}
+"""
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
@@ -57,6 +88,214 @@ def _configure() -> None:
 def _image_from_bytes(image_bytes: bytes) -> Image.Image:
     """Converts raw bytes to a PIL Image for Gemini multimodal input."""
     return Image.open(io.BytesIO(image_bytes))
+
+
+def _extract_json_object(raw: str) -> dict:
+    """Parses a JSON object from model output, tolerating fenced markdown."""
+    text = raw.strip()
+    fence = text.find("```")
+    if fence != -1:
+        after = text[fence + 3 :]
+        nl = after.find("\n")
+        if nl != -1:
+            after = after[nl + 1 :]
+        end = after.rfind("```")
+        if end != -1:
+            text = after[:end].strip()
+    return json.loads(text)
+
+
+_REQUIRED_SPEC_ROOT_KEYS = frozenset({
+    "schema_version",
+    "exam_track",
+    "task_family",
+    "stem",
+    "question",
+    "answer_format",
+    "requires_attachments",
+    "payload",
+    "teacher_summary",
+})
+
+
+def _validate_spec_root(data: dict) -> str | None:
+    """Returns an error string if invalid, else None."""
+    missing = _REQUIRED_SPEC_ROOT_KEYS - data.keys()
+    if missing:
+        return f"missing_keys:{sorted(missing)}"
+    if not isinstance(data.get("payload"), dict):
+        return "payload_not_object"
+    if data.get("schema_version") != OGE_AGENT_SPEC_VERSION:
+        return "schema_version_mismatch"
+    return None
+
+
+_EXTRACT_CATALOG_ID_PROMPTS: dict[str, str] = {
+    "reshu_oge": (
+        "По скриншоту задания (часто Решу ОГЭ или похожий вид) найди номер задачи в базе. "
+        "Обычно это число после символа № или в строке вида «Тип N № 43766». "
+        "Верни РОВНО один JSON-объект вида {\"problem_id\": \"43766\"} — только цифры в строке. "
+        "Если номер не удаётся определить, верни {\"problem_id\": null}. "
+        "Без markdown и без текста вокруг JSON."
+    ),
+    "kege": (
+        "По скриншоту задания из материалов КЕГЭ / КИМ ЕГЭ найди числовой идентификатор задания "
+        "(часто в шапке или после «№»). Верни JSON {\"problem_id\": \"...\"} где значение — только цифры. "
+        "Если не найден — {\"problem_id\": null}. Только JSON, без markdown."
+    ),
+    "fipi": (
+        "По скриншоту найди код или номер, связанный с формулировкой задания ФИПИ / кодификатора "
+        "(например фрагмент вроде 1.2.2 или иной краткий код без длинного текста условия). "
+        "Верни JSON {\"problem_id\": \"код\"}: латиница/цифры/точки допустимы, без пробелов в значении. "
+        "Если нет — {\"problem_id\": null}. Только JSON, без markdown."
+    ),
+}
+
+
+def extract_catalog_problem_id(image_bytes: bytes, source: str) -> str | None:
+    """Calls Gemini vision to read catalog problem id from a screenshot.
+
+    ``source`` is one of: reshu_oge, kege, fipi.
+
+    Returns digits/compact string or None; raises ValueError / RuntimeError on hard failures.
+    """
+    prompt = _EXTRACT_CATALOG_ID_PROMPTS.get(source)
+    if not prompt:
+        raise ValueError(f"Unknown task catalog source: {source!r}")
+
+    _configure()
+    model = genai.GenerativeModel(model_name="gemini-1.5-flash")
+    image = _image_from_bytes(image_bytes)
+    try:
+        response = model.generate_content([image, prompt])
+        raw_text = (response.text or "").strip()
+    except Exception as exc:
+        raise RuntimeError(f"Gemini extract_catalog_problem_id failed: {exc}") from exc
+
+    if not raw_text:
+        return None
+
+    try:
+        root = _extract_json_object(raw_text)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None
+
+    if not isinstance(root, dict):
+        return None
+
+    pid = root.get("problem_id")
+    if pid is None:
+        return None
+    if isinstance(pid, (int, float)):
+        s = str(int(pid))
+        return s if s.isdigit() else None
+    if isinstance(pid, str):
+        s = pid.strip()
+        return s if s else None
+    return None
+
+
+def extract_catalog_problem_id_or_fallback(image_bytes: bytes, source: str) -> str | None:
+    """Never raises; returns None when extraction is impossible or API is down."""
+    try:
+        return extract_catalog_problem_id(image_bytes, source)
+    except (ValueError, RuntimeError):
+        return None
+
+
+@dataclass(frozen=True)
+class StructuredAnalyzeOutcome:
+    """Result of multimodal structured task ingest (never raises from the fallback wrapper)."""
+
+    teacher_summary: str
+    spec_json: str | None
+    spec_status: str
+    spec_error: str | None = None
+
+
+def analyze_task_structured(
+    image_bytes: bytes, solution_code: str, task_family: str
+) -> tuple[dict, str]:
+    """Calls Gemini; returns (spec_dict_without_teacher_summary, teacher_summary)."""
+    _configure()
+    model = genai.GenerativeModel(model_name="gemini-1.5-flash")
+    prompt = _STRUCTURED_TASK_PROMPT_TEMPLATE.format(
+        schema_version=OGE_AGENT_SPEC_VERSION,
+        solution_code=solution_code or "(решение не указано)",
+        task_family=task_family or "(не указан)",
+    )
+    image = _image_from_bytes(image_bytes)
+    try:
+        response = model.generate_content([image, prompt])
+        raw_text = (response.text or "").strip()
+    except Exception as exc:
+        raise RuntimeError(f"Gemini structured task call failed: {exc}") from exc
+
+    if not raw_text:
+        raise RuntimeError("Gemini returned an empty response")
+
+    try:
+        root = _extract_json_object(raw_text)
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise RuntimeError(f"model_output_not_json:{exc}") from exc
+
+    if not isinstance(root, dict):
+        raise RuntimeError("model_output_not_object")
+
+    err = _validate_spec_root(root)
+    if err:
+        raise RuntimeError(f"invalid_spec:{err}")
+
+    summary = root.get("teacher_summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise RuntimeError("invalid_spec:teacher_summary")
+
+    teacher_summary = summary.strip()
+    spec_body = {k: v for k, v in root.items() if k != "teacher_summary"}
+    return spec_body, teacher_summary
+
+
+def analyze_task_structured_or_fallback(
+    image_bytes: bytes, solution_code: str, task_family: str
+) -> StructuredAnalyzeOutcome:
+    """Multimodal structured ingest; never raises — safe for FastAPI BackgroundTasks."""
+    try:
+        spec_body, teacher_summary = analyze_task_structured(image_bytes, solution_code, task_family)
+    except ValueError:
+        stub = "(анализ недоступен: ключ Gemini не настроен)"
+        return StructuredAnalyzeOutcome(
+            teacher_summary=stub,
+            spec_json=None,
+            spec_status="skipped",
+            spec_error="gemini_key_missing",
+        )
+    except RuntimeError as exc:
+        msg = str(exc)
+        loose_summary = analyze_task_or_fallback(image_bytes, solution_code)
+        return StructuredAnalyzeOutcome(
+            teacher_summary=loose_summary,
+            spec_json=None,
+            spec_status="failed",
+            spec_error=msg[:500],
+        )
+
+    try:
+        canonical = json.dumps(spec_body, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        loose_summary = analyze_task_or_fallback(image_bytes, solution_code)
+        return StructuredAnalyzeOutcome(
+            teacher_summary=loose_summary,
+            spec_json=None,
+            spec_status="failed",
+            spec_error=f"json_serialize:{exc}"[:500],
+        )
+
+    return StructuredAnalyzeOutcome(
+        teacher_summary=teacher_summary,
+        spec_json=canonical,
+        spec_status="ok",
+        spec_error=None,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -11,9 +11,15 @@
     "build": "tsc -b && vite build",
     "desktop": "npm run build && electron .",
     "dist:win": "npm run build && electron-builder --win portable",
-    "tauri:dev": "tauri dev",
+    "tauri:dev": "npx kill-port 5173 && tauri dev",
     "tauri:build": "tauri build",
-    "lint": "eslint .",
+    "lint": "oxlint .",
+    "lint:fix": "oxlint . --fix",
+    "lint:types": "oxlint . --type-aware --type-check",
+    "fmt": "oxfmt --ignore-path .prettierignore src electron vite.config.ts tsconfig.json tsconfig.app.json tsconfig.node.json",
+    "fmt:check": "oxfmt --check --ignore-path .prettierignore src electron vite.config.ts tsconfig.json tsconfig.app.json tsconfig.node.json",
+    "check": "npm run lint && npm run fmt:check",
+    "typecheck": "tsc -b --noEmit",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -24,7 +30,6 @@
     "tldraw": "^4.5.10"
   },
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
     "@tailwindcss/vite": "^4.2.4",
     "@tauri-apps/cli": "^2.10.1",
     "@types/node": "^24.12.2",
@@ -33,13 +38,12 @@
     "@vitejs/plugin-react": "^6.0.1",
     "electron": "^41.3.0",
     "electron-builder": "^26.8.1",
-    "eslint": "^10.2.1",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "eslint-plugin-react-refresh": "^0.5.2",
-    "globals": "^17.5.0",
+    "kill-port": "^2.0.1",
+    "oxfmt": "^0.48.0",
+    "oxlint": "^1.63.0",
+    "oxlint-tsgolint": "^0.22.1",
     "tailwindcss": "^4.2.4",
     "typescript": "~6.0.2",
-    "typescript-eslint": "^8.58.2",
     "vite": "^8.0.10"
   },
   "build": {
