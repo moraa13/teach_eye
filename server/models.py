@@ -21,7 +21,7 @@ from sqlalchemy import (
     create_engine,
     event,
 )
-from sqlalchemy.orm import declarative_base, relationship, sessionmaker
+from sqlalchemy.orm import backref, declarative_base, relationship, sessionmaker
 
 DATABASE_URL = "sqlite:///./teacher_eye.db"
 
@@ -379,7 +379,9 @@ class TaskTopic(Base):
     meta_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
-    children = relationship("TaskTopic", backref="parent", remote_side=[id])
+    # Adjacency-list tree: `children` is the collection side, `parent` (backref) the scalar side.
+    # remote_side=[id] must sit on the parent backref so children resolves to the many side.
+    children = relationship("TaskTopic", backref=backref("parent", remote_side=[id]))
     task_links = relationship("TaskTopicLink", back_populates="topic", cascade="all, delete-orphan")
 
 

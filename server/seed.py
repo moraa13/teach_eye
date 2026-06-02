@@ -52,6 +52,15 @@ def seed_taxonomy() -> int:
             db.flush()  # assign id so children in this same pass can resolve the parent
             slug_to_id[topic.slug] = topic.id
 
+        # Prune provisional topics that were removed/renamed in the taxonomy — but never delete a
+        # topic that already has tasks linked to it (those need a manual re-home, not a silent drop).
+        current_slugs = {item["slug"] for item in oge_taxonomy.iter_topics()}
+        for stale in db.query(TaskTopic).filter(~TaskTopic.slug.in_(current_slugs)).all():
+            if stale.task_links or stale.children:
+                print(f"  [taxonomy] keeping stale topic '{stale.slug}' (has tasks/children — re-home manually)")
+                continue
+            db.delete(stale)
+
         db.commit()
         return db.query(TaskTopic).count()
     finally:
