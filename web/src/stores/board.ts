@@ -13,10 +13,44 @@ export type TaskNodeData = {
   kind: "task";
   task: BankTask;
   sceneId: string;
+  /** Where this task was pushed: board-only, selected students, or everyone. */
+  target?: "board" | "selected" | "everyone";
 };
 
+// ── Free-form annotation nodes (sticky notes, comments, text blocks) ──────────
+// `onChange` is injected transiently at render time so nodes can edit themselves;
+// it is stripped before the board is persisted (see TeacherBoard `serializeNode`).
+
+export type NoteNodeData = {
+  kind: "note";
+  text: string;
+  color: string;
+  onChange?: (patch: Partial<Pick<NoteNodeData, "text" | "color">>) => void;
+};
+
+export type CommentNodeData = {
+  kind: "comment";
+  text: string;
+  author?: string;
+  onChange?: (patch: Partial<Pick<CommentNodeData, "text">>) => void;
+};
+
+export type TextBlockNodeData = {
+  kind: "text";
+  text: string;
+  variant: "heading" | "paragraph";
+  onChange?: (patch: Partial<Pick<TextBlockNodeData, "text" | "variant">>) => void;
+};
+
+export type BoardNodeData =
+  | SceneNodeData
+  | TaskNodeData
+  | NoteNodeData
+  | CommentNodeData
+  | TextBlockNodeData;
+
 type BoardStore = {
-  nodes: Node<SceneNodeData | TaskNodeData>[];
+  nodes: Node<BoardNodeData>[];
   edges: Edge[];
   setNodes: (nodes: Node[]) => void;
   setEdges: (edges: Edge[]) => void;

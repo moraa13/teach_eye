@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import ReactFlow, {
   Background, Controls, MiniMap, addEdge,
   useNodesState, useEdgesState,
-  type Connection, type Node,
+  type Connection, type Node, type ReactFlowInstance,
 } from "reactflow";
 import "reactflow/dist/style.css";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -10,13 +10,25 @@ import { motion, AnimatePresence } from "framer-motion";
 
 import SceneNode from "../components/canvas/SceneNode";
 import TaskNode from "../components/canvas/TaskNode";
+import NoteNode from "../components/canvas/NoteNode";
+import CommentNode from "../components/canvas/CommentNode";
+import TextBlockNode from "../components/canvas/TextBlockNode";
+import { buildLessonPayload, readBoardBlob, serializeNode } from "../components/canvas/boardPersist";
 import BankSidebar from "../components/BankSidebar";
 import TeacherLayout from "../components/TeacherLayout";
 import { lessonApi, runApi } from "../api";
 import type { BankTask, Lesson, LessonRun } from "../types";
-import type { SceneNodeData, TaskNodeData } from "../stores/board";
+import type { BoardNodeData, SceneNodeData, TaskNodeData } from "../stores/board";
 
-const nodeTypes = { scene: SceneNode, task: TaskNode };
+const nodeTypes = {
+  scene: SceneNode,
+  task: TaskNode,
+  note: NoteNode,
+  comment: CommentNode,
+  text: TextBlockNode,
+};
+
+type AnnotationKind = "note" | "comment" | "text";
 
 const ALL_CLASSES = [
   "6Д","6Е","6З","6И","6Л",
@@ -196,33 +208,110 @@ export default function TeacherBoard() {
   const [bankOpen, setBankOpen] = useState(false);
   const [launchOpen, setLaunchOpen] = useState(false);
 
-  const [nodes, setNodes, onNodesChange] = useNodesState([]);
+  const [nodes, setNodes, onNodesChange] = useNodesState<BoardNodeData>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
 
-  // Load lesson from ?lesson= query param
+  const instanceRef = useRef<ReactFlowInstance | null>(null);
+  const [boardReady, setBoardReady] = useState(false);
+  const saveTimer = useRef<number | undefined>(undefined);
+
+  // Patch one node's data in place (used by self-editing annotation nodes).
+  const updateNodeData = useCallback(
+    (id: string, patch: Record<string, unknown>) => {
+      setNodes((nds) =>
+        nds.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...patch } } : n)),
+      );
+    },
+    [setNodes],
+  );
+
+  // Re-attach the transient onChange handler to annotation nodes after (de)serialization,
+  // so they can edit themselves without the handler ever being persisted.
+  const attachHandlers = useCallback(
+    (list: Node<BoardNodeData>[]): Node<BoardNodeData>[] =>
+      list.map((n) => {
+        const kind = (n.data as { kind?: string })?.kind;
+        if (kind === "note" || kind === "comment" || kind === "text") {
+          return {
+            ...n,
+            data: { ...n.data, onChange: (p: Record<string, unknown>) => updateNodeData(n.id, p) },
+          };
+        }
+        return n;
+      }),
+    [updateNodeData],
+  );
+
+  // Load lesson from ?lesson= query param; restore the saved board canvas if present.
   useEffect(() => {
     const id = searchParams.get("lesson");
     if (!id) return;
+    setBoardReady(false);
     lessonApi.get(Number(id))
       .then((l) => {
         setLesson(l);
-        setNodes(lessonToNodes(l));
-        setEdges([]);
+        const blob = readBoardBlob(l);
+        if (blob && blob.nodes.length) {
+          setNodes(attachHandlers(blob.nodes as unknown as Node<BoardNodeData>[]));
+          setEdges(blob.edges ?? []);
+        } else {
+          setNodes(lessonToNodes(l) as Node<BoardNodeData>[]);
+          setEdges([]);
+        }
+        // Defer marking ready so the initial setNodes doesn't trigger a save.
+        requestAnimationFrame(() => setBoardReady(true));
       })
       .catch(() => {});
-  }, [searchParams]);
+  }, [searchParams, attachHandlers, setNodes, setEdges]);
+
+  // Debounced board persistence into the lesson's first-scene layout blob.
+  useEffect(() => {
+    if (!boardReady || !lesson) return;
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => {
+      const blob = { nodes: nodes.map(serializeNode), edges };
+      lessonApi.update(lesson.id, buildLessonPayload(lesson, blob)).catch(() => {});
+    }, 800);
+    return () => window.clearTimeout(saveTimer.current);
+  }, [nodes, edges, boardReady, lesson]);
 
   const onConnect = useCallback(
     (conn: Connection) => setEdges((eds) => addEdge({ ...conn, animated: true }, eds)),
     [setEdges],
   );
 
-  function handleAddTask(task: BankTask) {
+  // Center of the current viewport in flow coordinates (for inserting new nodes).
+  const centerPosition = useCallback(() => {
+    const inst = instanceRef.current;
+    if (inst) {
+      return inst.screenToFlowPosition({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
+    }
+    return { x: 200 + Math.random() * 120, y: 140 + Math.random() * 120 };
+  }, []);
+
+  function addAnnotation(kind: AnnotationKind) {
+    const id = `${kind}-${Date.now()}`;
+    const base: BoardNodeData =
+      kind === "note"
+        ? { kind: "note", text: "", color: "yellow" }
+        : kind === "comment"
+          ? { kind: "comment", text: "", author: "" }
+          : { kind: "text", text: "", variant: "paragraph" };
+    const node: Node<BoardNodeData> = {
+      id,
+      type: kind,
+      position: centerPosition(),
+      data: { ...base, onChange: (p: Record<string, unknown>) => updateNodeData(id, p) },
+    };
+    setNodes((nds) => [...nds, node]);
+  }
+
+  function handleAddTask(task: BankTask, position?: { x: number; y: number }) {
     const newNode: Node<TaskNodeData> = {
       id: `task-bank-${task.id}-${Date.now()}`,
       type: "task",
-      position: { x: 480 + Math.random() * 100, y: 60 + Math.random() * 240 },
-      data: { kind: "task", task, sceneId: "" },
+      position: position ?? centerPosition(),
+      data: { kind: "task", task, sceneId: "", target: "board" },
     };
     setNodes((nds) => [...nds, newNode]);
   }
@@ -235,6 +324,32 @@ export default function TeacherBoard() {
       >
         ← Библиотека
       </button>
+
+      {lesson && (
+        <div className="flex items-center gap-1 mr-1 pr-2 border-r border-surface-200">
+          <button
+            onClick={() => addAnnotation("note")}
+            className="text-sm px-2.5 py-1.5 rounded-lg border border-surface-200 text-surface-700 hover:border-amber-400 hover:bg-amber-50 transition-colors"
+            title="Добавить заметку"
+          >
+            🗒 Заметка
+          </button>
+          <button
+            onClick={() => addAnnotation("comment")}
+            className="text-sm px-2.5 py-1.5 rounded-lg border border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-50 transition-colors"
+            title="Добавить комментарий"
+          >
+            💬 Коммент
+          </button>
+          <button
+            onClick={() => addAnnotation("text")}
+            className="text-sm px-2.5 py-1.5 rounded-lg border border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-50 transition-colors"
+            title="Добавить текстовый блок"
+          >
+            🔤 Текст
+          </button>
+        </div>
+      )}
 
       {lesson && (
         <button
@@ -287,12 +402,18 @@ export default function TeacherBoard() {
             nodes={nodes} edges={edges}
             onNodesChange={onNodesChange} onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            onInit={(inst) => { instanceRef.current = inst; }}
             nodeTypes={nodeTypes}
             fitView fitViewOptions={{ padding: 0.2 }}
             onDrop={(e) => {
               e.preventDefault();
               const raw = e.dataTransfer.getData("application/teacheye-task");
-              if (raw) handleAddTask(JSON.parse(raw) as BankTask);
+              if (!raw) return;
+              const position = instanceRef.current?.screenToFlowPosition({
+                x: e.clientX,
+                y: e.clientY,
+              });
+              handleAddTask(JSON.parse(raw) as BankTask, position);
             }}
             onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; }}
           >

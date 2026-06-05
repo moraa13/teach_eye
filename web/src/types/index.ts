@@ -39,6 +39,7 @@ export type Widget = {
   widget_type: string;
   title: string;
   order_index?: number;
+  layout?: Record<string, unknown>;
   config: Record<string, unknown>;
 };
 
@@ -46,6 +47,8 @@ export type Scene = {
   id: number;
   title: string;
   order_index?: number;
+  scene_type?: string;
+  layout?: Record<string, unknown>;
   notes_text: string;
   widgets: Widget[];
 };
@@ -55,6 +58,12 @@ export type Lesson = {
   title: string;
   topic: string;
   grade_band?: string;
+  level?: string;
+  author_name?: string;
+  summary?: string;
+  tags?: string[];
+  status?: string;
+  is_template?: boolean;
   scenes: Scene[];
 };
 
