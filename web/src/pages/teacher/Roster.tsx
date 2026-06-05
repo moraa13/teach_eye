@@ -1,13 +1,16 @@
 import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import TeacherLayout from "../../components/TeacherLayout";
-import { authApi, teacherApi, type RosterStudent } from "../../api";
+import { useRosterStore } from "../../stores/roster";
+import type { RosterStudent } from "../../api";
 
 export default function Roster() {
-  const [classes, setClasses] = useState<string[]>([]);
-  const [className, setClassName] = useState("");
-  const [students, setStudents] = useState<RosterStudent[]>([]);
-  const [loading, setLoading] = useState(false);
+  const {
+    classes, students, selectedClass,
+    studentsLoading,
+    fetchClasses, fetchStudents, setSelectedClass,
+    createStudent, deleteStudent, setPin, importStudents,
+  } = useRosterStore();
 
   const [newName, setNewName] = useState("");
   const [importing, setImporting] = useState(false);
@@ -16,51 +19,40 @@ export default function Roster() {
   const [revealedPin, setRevealedPin] = useState<{ name: string; pin: string } | null>(null);
   const [error, setError] = useState("");
 
+  // Fetch classes on mount.
   useEffect(() => {
-    authApi.classes().then((r) => setClasses(r.classes)).catch(() => {});
-  }, []);
+    fetchClasses();
+  }, [fetchClasses]);
 
-  async function load(cls = className) {
-    setLoading(true);
-    try {
-      setStudents(await teacherApi.students(cls || undefined));
-    } finally {
-      setLoading(false);
-    }
-  }
-
+  // Fetch students when selected class changes.
   useEffect(() => {
-    load(className);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [className]);
+    if (selectedClass) fetchStudents(selectedClass);
+  }, [selectedClass, fetchStudents]);
 
   async function addStudent(e: React.FormEvent) {
     e.preventDefault();
     const name = newName.trim();
-    if (!name || !className) {
+    if (!name || !selectedClass) {
       setError("Выберите класс и введите имя");
       return;
     }
     setError("");
     try {
-      await teacherApi.createStudent(name, className);
+      await createStudent(name, selectedClass);
       setNewName("");
-      load();
     } catch (err) {
       setError(err instanceof Error && err.message.includes("409") ? "Такой ученик уже есть" : "Не удалось добавить");
     }
   }
 
   async function issuePin(s: RosterStudent) {
-    const r = await teacherApi.setPin(s.id);
+    const r = await setPin(s.id);
     setRevealedPin({ name: r.name, pin: r.pin });
-    load();
   }
 
   async function removeStudent(s: RosterStudent) {
     if (!confirm(`Удалить ученика «${s.name}» из ростера?`)) return;
-    await teacherApi.deleteStudent(s.id);
-    load();
+    await deleteStudent(s.id);
   }
 
   async function runImport() {
@@ -71,15 +63,14 @@ export default function Roster() {
       .filter(Boolean)
       .map((line) => {
         const [name, cls] = line.split(/[,;\t]/).map((p) => p.trim());
-        return { name, class_name: (cls || className).toUpperCase() };
+        return { name, class_name: (cls || selectedClass).toUpperCase() };
       })
       .filter((it) => it.name && it.class_name);
     if (items.length === 0) return;
-    const r = await teacherApi.importStudents(items);
+    const r = await importStudents(items);
     setImportText("");
     setImporting(false);
     setError(`Импорт: добавлено ${r.created}, пропущено ${r.skipped}`);
-    load();
   }
 
   return (
@@ -116,8 +107,8 @@ export default function Roster() {
         {/* Controls */}
         <div className="flex items-center gap-3 flex-wrap">
           <select
-            value={className}
-            onChange={(e) => setClassName(e.target.value)}
+            value={selectedClass}
+            onChange={(e) => setSelectedClass(e.target.value)}
             className="px-4 py-2.5 rounded-xl border border-surface-200 focus:border-brand-400 focus:outline-none bg-white"
           >
             <option value="">Все классы</option>
@@ -130,13 +121,13 @@ export default function Roster() {
             <input
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              placeholder={className ? `Новый ученик в ${className}` : "Сначала выберите класс"}
-              disabled={!className}
+              placeholder={selectedClass ? `Новый ученик в ${selectedClass}` : "Сначала выберите класс"}
+              disabled={!selectedClass}
               className="flex-1 px-4 py-2.5 rounded-xl border border-surface-200 focus:border-brand-400 focus:outline-none disabled:bg-surface-50"
             />
             <button
               type="submit"
-              disabled={!className || !newName.trim()}
+              disabled={!selectedClass || !newName.trim()}
               className="px-4 py-2.5 rounded-xl bg-brand-500 text-white font-medium hover:bg-brand-600 disabled:opacity-40 transition-colors whitespace-nowrap"
             >
               + Добавить
@@ -188,11 +179,11 @@ export default function Roster() {
 
         {/* Student list */}
         <div className="space-y-2">
-          {loading ? (
+          {studentsLoading ? (
             <p className="text-surface-700 text-sm py-8 text-center">Загрузка…</p>
           ) : students.length === 0 ? (
             <p className="text-surface-700 text-sm py-8 text-center">
-              {className ? `В классе ${className} пока нет учеников.` : "Ростер пуст — добавьте учеников."}
+              {selectedClass ? `В классе ${selectedClass} пока нет учеников.` : "Ростер пуст — добавьте учеников."}
             </p>
           ) : (
             students.map((s) => (
