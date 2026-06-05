@@ -69,6 +69,13 @@ class Student(Base):
     # [LOGIC-ANCHOR] last_seen drives the online indicator in the admin dashboard.
     # NULL means the student has never sent a heartbeat (pre-Session 5 records).
     last_seen = Column(DateTime, nullable=True)
+    # ── Roster + PIN auth (Session 20) ─────────────────────────────────────
+    # Students are pre-created by the teacher (the roster) and log in by picking
+    # themselves and typing a short PIN. The PIN is salted+hashed (pbkdf2, see
+    # server/auth.py) — the raw PIN is never stored. NULL pin_hash means "no PIN
+    # set yet" (legacy rows, or the teacher hasn't issued one), which blocks login.
+    pin_hash = Column(String, nullable=True)
+    pin_salt = Column(String, nullable=True)
 
     sessions = relationship("Session", back_populates="student")
 
@@ -258,6 +265,7 @@ class LessonRun(Base):
     id = Column(Integer, primary_key=True, index=True)
     lesson_id = Column(Integer, ForeignKey("lessons.id"), nullable=False)
     class_name = Column(String, nullable=True)
+    access_code = Column(String, nullable=True, unique=True, index=True)
     status = Column(String, default="active")
     current_scene_index = Column(Integer, default=0)
     highest_unlocked_scene_index = Column(Integer, default=0)
@@ -456,3 +464,67 @@ class TaskDraft(Base):
     ingest_error = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+# ===========================================================================
+# Auth (Session 20) — opaque bearer tokens for the role-aware web cabinets.
+# We deliberately keep DB-backed opaque tokens (not JWT): it matches the project's
+# existing session-row pattern, makes logout / "kick a student" a simple row delete,
+# and needs no secret-key management. Validation lives in server/auth.py.
+# ===========================================================================
+
+
+class AuthToken(Base):
+    """A bearer token tying a client to one identity (teacher or a specific student).
+
+    subject_type is "teacher" or "student". For students, subject_id is the Student.id
+    so every authenticated request resolves to a persistent roster identity. For the
+    single teacher account subject_id is NULL (multi-teacher is a future extension).
+    expires_at lets stale tokens be rejected; revoking is just deleting the row.
+    """
+
+    __tablename__ = "auth_tokens"
+    __table_args__ = (
+        Index("ix_auth_tokens_subject", "subject_type", "subject_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    # [LOGIC-ANCHOR] token is the opaque secret the client sends as `Authorization: Bearer`.
+    token = Column(String, nullable=False, unique=True, index=True)
+    subject_type = Column(String, nullable=False)          # teacher | student
+    subject_id = Column(Integer, nullable=True)            # Student.id for students; NULL for the teacher
+    created_at = Column(DateTime, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=True)
+    last_used_at = Column(DateTime, nullable=True)
+
+
+class TaskAttempt(Base):
+    """One graded answer a student submitted to a bank task — the backbone of all statistics.
+
+    Recorded server-side at grade time (see /bank/tasks/{id}/grade) against the student's persistent
+    roster identity, so the student cabinet and the teacher dashboard both aggregate from one place.
+    oge_task_number and topic_slug are denormalized from the task at write time so stats queries stay
+    a single-table scan and survive later edits/deletes of the task. Every attempt is kept (retries
+    included) — that history is what lets us tell "understood once" from "learned" over time.
+    """
+
+    __tablename__ = "task_attempts"
+    __table_args__ = (
+        Index("ix_task_attempts_student_created", "student_id", "created_at"),
+        Index("ix_task_attempts_task", "task_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("students.id"), nullable=False, index=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    lesson_run_id = Column(Integer, ForeignKey("lesson_runs.id"), nullable=True)
+    scene_id = Column(Integer, nullable=True)
+    oge_task_number = Column(Integer, nullable=True, index=True)  # denormalized from the task
+    topic_slug = Column(String, nullable=True, index=True)        # primary topic, denormalized
+    answer_text = Column(Text, nullable=True)
+    is_correct = Column(Boolean, nullable=False, default=False)
+    stars_tenths = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    student = relationship("Student")
+    task = relationship("Task")

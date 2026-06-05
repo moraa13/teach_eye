@@ -52,3 +52,17 @@ desktop/lesson-app/src-tauri/target/
 dist/
 build/
 *.db
+*.db-shm
+*.db-wal
+*.db-shm.bak-*
+*.db-wal.bak-*
+*.db.bak-*
+
+# External tools (not part of TeachEye source)
+vikunja/
+vikunja-deploy/
+AI-Engineering-Coach/
+
+# Claude Code / agent runtime artifacts
+.agents/
+skills-lock.json

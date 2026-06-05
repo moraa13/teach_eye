@@ -65,6 +65,11 @@ TASK_SOURCE_PREFIX: dict[str, str] = {
 # [STUB-FOR-VIBE] Replace with a real key before Session 3: Gemini AI Feedback.
 GEMINI_API_KEY = "YOUR_GEMINI_API_KEY_HERE"
 
+# Anthropic Claude API key — used by server/ai_engine.py for task analysis and feedback.
+# Set via environment variable ANTHROPIC_API_KEY or replace the placeholder below.
+import os as _os
+ANTHROPIC_API_KEY: str = _os.environ.get("ANTHROPIC_API_KEY", "YOUR_ANTHROPIC_API_KEY_HERE")
+
 # Tray
 TRAY_TOOLTIP = "Teacher's Eye — session active"
 

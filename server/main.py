@@ -11,6 +11,8 @@ import base64
 import csv
 import io
 import json
+import random
+import string
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -44,6 +46,7 @@ from server.lesson_mode import (
     sync_lesson_from_blueprint,
 )
 from server.models import (
+    AuthToken,
     Base,
     CodeRun,
     Lesson,
@@ -57,9 +60,35 @@ from server.models import (
     Student,
     Submission,
     Task,
+    TaskAttempt,
+    TaskDraft,
+    TaskTopic,
+    TaskTopicLink,
     engine,
 )
-from shared.config import TASK_SOURCE_PREFIX, class_display_code, SESSION_DURATION_SECONDS
+from server import task_bank
+from server import template_engine
+from server.auth import (
+    Identity,
+    bearer_token,
+    current_identity,
+    generate_pin,
+    hash_secret,
+    issue_token,
+    optional_identity,
+    require_student,
+    require_teacher,
+    revoke_token,
+    verify_secret,
+)
+from server.ingestion import commit_draft, get_adapter, ingest, reject_draft
+from shared.config import (
+    ALL_CLASSES,
+    SESSION_DURATION_SECONDS,
+    TASK_SOURCE_PREFIX,
+    check_admin_password,
+    class_display_code,
+)
 
 # A student is considered online if their last_seen is within this window.
 _ONLINE_THRESHOLD_SECONDS = 90
@@ -227,7 +256,9 @@ class LessonRunCreateRequest(BaseModel):
 
 
 class LessonRunJoinRequest(BaseModel):
-    session_id: int
+    student_name: str = ""
+    class_name: str = ""
+    session_id: int | None = None  # desktop client passes its own session_id; web omits it
 
 
 class LessonRunAdvanceRequest(BaseModel):
@@ -261,6 +292,77 @@ class CodeRunRequest(BaseModel):
     session_id: int
     scene_id: int | None = None
     source_code: str
+
+
+# ── Task bank (Session 19) ─────────────────────────────────────────────────
+
+class IngestManualRequest(BaseModel):
+    title: str | None = None
+    oge_task_number: int | None = None
+    difficulty: str | None = None
+    topic_slugs: list[str] = Field(default_factory=list)
+    stem: str = ""
+    question: str = ""
+    answer_format: str | None = None
+    canonical_answer: str | None = None
+    verify_kind: str = "none"
+    verify_meta: dict = Field(default_factory=dict)
+    payload: dict = Field(default_factory=dict)
+    source_ref: str | None = None
+
+
+class DraftCommitRequest(BaseModel):
+    # Reviewer edits applied over the staged draft before it becomes a Task.
+    overrides: dict = Field(default_factory=dict)
+
+
+class BankGradeRequest(BaseModel):
+    answer: str
+    # When a student grades inside a live lesson, these let the server persist the attempt
+    # against their roster identity. Both optional so the legacy/anonymous path still works.
+    lesson_run_id: int | None = None
+    scene_id: int | None = None
+
+
+class TemplatePreviewRequest(BaseModel):
+    slot_values: dict = Field(default_factory=dict)
+    extra_text: str = ""
+
+
+class TemplateGenerateRequest(BaseModel):
+    slot_values: dict = Field(default_factory=dict)
+    extra_text: str = ""
+    lesson_id: int | None = None  # if set, also adds the generated task to this lesson
+
+
+# ── Auth & roster (Session 20) ─────────────────────────────────────────────
+
+class TeacherLoginRequest(BaseModel):
+    password: str
+
+
+class StudentLoginRequest(BaseModel):
+    student_id: int
+    pin: str
+
+
+class StudentCreateRequest(BaseModel):
+    name: str
+    class_name: str
+
+
+class StudentUpdateRequest(BaseModel):
+    name: str | None = None
+    class_name: str | None = None
+
+
+class RosterImportItem(BaseModel):
+    name: str
+    class_name: str
+
+
+class RosterImportRequest(BaseModel):
+    students: list[RosterImportItem] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +432,32 @@ def _generate_and_save_feedback(
             db.commit()
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Lesson-run access code helpers
+# ---------------------------------------------------------------------------
+
+# Unambiguous chars — excludes O, 0, I, 1, S, 5 to avoid misreading.
+_ACCESS_CODE_CHARS = "ABCDEFGHJKLMNPQRTUVWXYZ2346789"
+
+
+def _gen_access_code(db: DBSession) -> str:
+    """Generates a unique 6-char alphanumeric code for a lesson run.
+
+    Skips any code already used by an active run so students are never routed
+    to the wrong classroom.
+    """
+    for _ in range(40):
+        code = "".join(random.choices(_ACCESS_CODE_CHARS, k=6))
+        clash = (
+            db.query(LessonRun)
+            .filter(LessonRun.access_code == code, LessonRun.status == "active")
+            .first()
+        )
+        if not clash:
+            return code
+    return "".join(random.choices(_ACCESS_CODE_CHARS, k=8))
 
 
 # ---------------------------------------------------------------------------
@@ -565,6 +693,246 @@ def end_session(payload: SessionEndRequest, db: DBSession = Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
+# Auth — role-aware web cabinets (Session 20)
+#
+# Roster + PIN model: the teacher logs in with the shared admin password; students are
+# pre-created by the teacher (see /teacher/students below) and log in by picking themselves
+# from their class roster and typing their PIN. Identity is carried by an opaque bearer token.
+# ---------------------------------------------------------------------------
+
+def _identity_profile(identity: Identity) -> dict:
+    """Client-facing profile for the current identity (used by login responses and /auth/me)."""
+    return {
+        "role": identity.subject_type,
+        "student_id": identity.subject_id,
+        "name": identity.name,
+        "class_name": identity.class_name,
+    }
+
+
+@app.post("/auth/teacher/login", status_code=201)
+def teacher_login(payload: TeacherLoginRequest, db: DBSession = Depends(get_db)):
+    """Validates the shared teacher password and returns a teacher bearer token."""
+    if not check_admin_password(payload.password):
+        raise HTTPException(status_code=401, detail="Неверный пароль")
+    token = issue_token(db, "teacher", None)
+    return {
+        "token": token,
+        "profile": {"role": "teacher", "student_id": None, "name": "Учитель", "class_name": ""},
+    }
+
+
+@app.post("/auth/student/login", status_code=201)
+def student_login(payload: StudentLoginRequest, db: DBSession = Depends(get_db)):
+    """Validates a roster student's PIN and returns a student bearer token bound to their id."""
+    student = db.query(Student).filter(Student.id == payload.student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Ученик не найден")
+    if not verify_secret(payload.pin, student.pin_hash, student.pin_salt):
+        raise HTTPException(status_code=401, detail="Неверный PIN")
+
+    # Stamp last_seen so the teacher dashboard shows them active right after login.
+    student.last_seen = datetime.utcnow()
+    db.commit()
+
+    token = issue_token(db, "student", student.id)
+    return {
+        "token": token,
+        "profile": {
+            "role": "student",
+            "student_id": student.id,
+            "name": student.name,
+            "class_name": student.class_name,
+        },
+    }
+
+
+@app.post("/auth/logout")
+def logout(token: str | None = Depends(bearer_token), db: DBSession = Depends(get_db)):
+    """Revokes the caller's bearer token. Idempotent — an unknown/absent token is a no-op."""
+    if token:
+        revoke_token(db, token)
+    return {"ok": True}
+
+
+@app.get("/auth/me")
+def auth_me(identity: Identity = Depends(current_identity)):
+    """Returns the current identity's profile, or 401 if the token is missing/expired."""
+    return _identity_profile(identity)
+
+
+@app.get("/classes")
+def list_classes():
+    """Public list of class names for the student-login class picker (from the roster config)."""
+    return {"classes": ALL_CLASSES}
+
+
+@app.get("/roster/{class_name}")
+def public_roster(class_name: str, db: DBSession = Depends(get_db)):
+    """Public name picker for student login: ids + names of students in a class who have a PIN.
+
+    Only id + name are exposed, and only students the teacher has issued a PIN to appear — so the
+    picker doubles as an "activated" filter and never lists a student who cannot yet log in.
+    """
+    norm = class_name.strip().upper()
+    students = (
+        db.query(Student)
+        .filter(Student.class_name == norm, Student.pin_hash.isnot(None))
+        .order_by(Student.name)
+        .all()
+    )
+    return {"class_name": norm, "students": [{"id": s.id, "name": s.name} for s in students]}
+
+
+# ---------------------------------------------------------------------------
+# Teacher — roster management (Session 20)
+#
+# The teacher owns the student list: students are created here and activated by issuing a PIN
+# (the only moment the raw PIN is ever visible). All routes are teacher-gated.
+# ---------------------------------------------------------------------------
+
+def _teacher_student_view(s: Student) -> dict:
+    """Roster row for the teacher UI — exposes PIN *status* (has_pin) but never the PIN itself."""
+    return {
+        "id": s.id,
+        "name": s.name,
+        "class_name": s.class_name,
+        "has_pin": bool(s.pin_hash),
+        "last_seen": s.last_seen.isoformat() if s.last_seen else None,
+        "created_at": s.created_at.isoformat() if s.created_at else None,
+    }
+
+
+@app.get("/teacher/students")
+def teacher_list_students(
+    class_name: str | None = None,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Roster list, optionally filtered to one class, ordered by class then name."""
+    query = db.query(Student)
+    if class_name:
+        query = query.filter(Student.class_name == class_name.strip().upper())
+    students = query.order_by(Student.class_name, Student.name).all()
+    return [_teacher_student_view(s) for s in students]
+
+
+@app.post("/teacher/students", status_code=201)
+def teacher_create_student(
+    payload: StudentCreateRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Adds one student to the roster. (name, class) must be unique — same as the login identity."""
+    name = payload.name.strip()
+    class_name = payload.class_name.strip().upper()
+    if not name:
+        raise HTTPException(status_code=400, detail="Имя обязательно")
+    existing = (
+        db.query(Student)
+        .filter(Student.name == name, Student.class_name == class_name)
+        .first()
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail="Такой ученик уже есть в этом классе")
+    student = Student(name=name, class_name=class_name)
+    db.add(student)
+    db.commit()
+    db.refresh(student)
+    return _teacher_student_view(student)
+
+
+@app.patch("/teacher/students/{student_id}")
+def teacher_update_student(
+    student_id: int,
+    payload: StudentUpdateRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Renames or reassigns a student's class."""
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Ученик не найден")
+    if payload.name is not None:
+        student.name = payload.name.strip()
+    if payload.class_name is not None:
+        student.class_name = payload.class_name.strip().upper()
+    db.commit()
+    db.refresh(student)
+    return _teacher_student_view(student)
+
+
+@app.delete("/teacher/students/{student_id}")
+def teacher_delete_student(
+    student_id: int,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Removes a student from the roster and revokes any tokens they hold.
+
+    Past sessions/submissions are left intact as historical record (they no longer surface in the
+    roster). Deleting is a roster action, not a data purge.
+    """
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Ученик не найден")
+    db.query(AuthToken).filter(
+        AuthToken.subject_type == "student", AuthToken.subject_id == student_id
+    ).delete()
+    db.delete(student)
+    db.commit()
+    return {"ok": True, "deleted": student_id}
+
+
+@app.post("/teacher/students/{student_id}/pin", status_code=201)
+def teacher_set_pin(
+    student_id: int,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """(Re)issues a random PIN for a student and returns it ONCE — the teacher must relay it now.
+
+    The raw PIN is never persisted; only its salted hash. Re-issuing invalidates the old PIN.
+    """
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Ученик не найден")
+    pin = generate_pin()
+    student.pin_hash, student.pin_salt = hash_secret(pin)
+    db.commit()
+    return {"student_id": student.id, "name": student.name, "pin": pin}
+
+
+@app.post("/teacher/students/import", status_code=201)
+def teacher_import_students(
+    payload: RosterImportRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Bulk-adds students from a pasted list. Duplicates (by name+class) are skipped, not errored."""
+    created = 0
+    skipped = 0
+    for item in payload.students:
+        name = item.name.strip()
+        class_name = item.class_name.strip().upper()
+        if not name:
+            skipped += 1
+            continue
+        exists = (
+            db.query(Student)
+            .filter(Student.name == name, Student.class_name == class_name)
+            .first()
+        )
+        if exists:
+            skipped += 1
+            continue
+        db.add(Student(name=name, class_name=class_name))
+        created += 1
+    db.commit()
+    return {"created": created, "skipped": skipped}
+
+
+# ---------------------------------------------------------------------------
 # Lesson Mode — library, runs, previews, and code execution
 # ---------------------------------------------------------------------------
 
@@ -636,6 +1004,7 @@ def create_lesson_run(payload: LessonRunCreateRequest, db: DBSession = Depends(g
     run = LessonRun(
         lesson_id=lesson.id,
         class_name=payload.class_name.strip().upper(),
+        access_code=_gen_access_code(db),
         status="active",
         current_scene_index=0,
         highest_unlocked_scene_index=0,
@@ -653,6 +1022,19 @@ def list_lesson_runs(db: DBSession = Depends(get_db)):
     """Returns all lesson runs ordered by most recent first."""
     runs = db.query(LessonRun).order_by(LessonRun.id.desc()).all()
     return [serialize_run(run) for run in runs]
+
+
+@app.get("/lesson-runs/by-code/{code}")
+def get_lesson_run_by_code(code: str, db: DBSession = Depends(get_db)):
+    """Looks up an active lesson run by its human-readable access code."""
+    run = (
+        db.query(LessonRun)
+        .filter(LessonRun.access_code == code.strip().upper(), LessonRun.status == "active")
+        .first()
+    )
+    if not run:
+        raise HTTPException(status_code=404, detail="Код урока не найден или урок завершён")
+    return {"run": serialize_run(run), "lesson": serialize_run_lesson(run)}
 
 
 @app.get("/lesson-runs/{lesson_run_id}")
@@ -695,25 +1077,88 @@ def inspect_lesson_participant(lesson_run_id: int, session_id: int, db: DBSessio
 
 
 @app.post("/lesson-runs/{lesson_run_id}/join", status_code=201)
-def join_lesson_run(lesson_run_id: int, payload: LessonRunJoinRequest, db: DBSession = Depends(get_db)):
-    """Creates or returns the student's participant state inside a live lesson run."""
+def join_lesson_run(
+    lesson_run_id: int,
+    payload: LessonRunJoinRequest,
+    identity: Identity | None = Depends(optional_identity),
+    db: DBSession = Depends(get_db),
+):
+    """Creates or returns the student's participant state inside a live lesson run.
+
+    A logged-in student is bound by their token (name/class come from the roster, not the body).
+    Anonymous web clients may pass student_name + class_name to create a session inline, and legacy
+    desktop clients may pass an existing session_id to skip student creation.
+    """
     run = _get_lesson_run_or_404(lesson_run_id, db)
-    session = db.query(SessionModel).filter(SessionModel.id == payload.session_id).first()
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
+
+    if identity and identity.is_student and identity.subject_id:
+        # Authenticated student — bind participation to their persistent roster identity, reusing
+        # the session they already joined this run with so a refresh doesn't fork their progress.
+        existing = (
+            db.query(LessonParticipantState)
+            .join(SessionModel, LessonParticipantState.session_id == SessionModel.id)
+            .filter(
+                LessonParticipantState.lesson_run_id == lesson_run_id,
+                SessionModel.student_id == identity.subject_id,
+            )
+            .first()
+        )
+        if existing:
+            session = db.query(SessionModel).filter(SessionModel.id == existing.session_id).first()
+        else:
+            session = SessionModel(
+                student_id=identity.subject_id,
+                duration_seconds=_session_config["duration_seconds"],
+                status="active",
+                start_time=datetime.utcnow(),
+            )
+            db.add(session)
+            db.flush()
+    elif payload.session_id is not None:
+        # Legacy path: desktop already manages its own session.
+        session = db.query(SessionModel).filter(SessionModel.id == payload.session_id).first()
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+    else:
+        # Web path: create or upsert student + fresh session in one shot.
+        name = payload.student_name.strip()
+        class_name = payload.class_name.strip().upper()
+        if not name:
+            raise HTTPException(status_code=400, detail="student_name or session_id is required")
+
+        student = (
+            db.query(Student)
+            .filter(Student.name == name, Student.class_name == class_name)
+            .first()
+        )
+        if not student:
+            student = Student(name=name, class_name=class_name)
+            db.add(student)
+            db.flush()
+
+        code = _next_class_student_number(class_name, db)
+        session = SessionModel(
+            student_id=student.id,
+            session_code=code,
+            duration_seconds=_session_config["duration_seconds"],
+            status="active",
+            start_time=datetime.utcnow(),
+        )
+        db.add(session)
+        db.flush()
 
     participant = (
         db.query(LessonParticipantState)
         .filter(
             LessonParticipantState.lesson_run_id == lesson_run_id,
-            LessonParticipantState.session_id == payload.session_id,
+            LessonParticipantState.session_id == session.id,
         )
         .first()
     )
     if not participant:
         participant = LessonParticipantState(
             lesson_run_id=lesson_run_id,
-            session_id=payload.session_id,
+            session_id=session.id,
             current_scene_index=run.current_scene_index,
             highest_unlocked_scene_index=run.highest_unlocked_scene_index,
             preview_json=dump_json({"scene_index": run.current_scene_index, "status": "joined"}),
@@ -722,10 +1167,10 @@ def join_lesson_run(lesson_run_id: int, payload: LessonRunJoinRequest, db: DBSes
             last_preview_at=datetime.utcnow(),
         )
         db.add(participant)
-        db.commit()
-        db.refresh(participant)
 
-    return {"run": serialize_run(run), "participant": serialize_participant(participant)}
+    db.commit()
+    db.refresh(participant)
+    return {"run": serialize_run(run), "participant": serialize_participant(participant), "session_id": session.id}
 
 
 @app.post("/lesson-runs/{lesson_run_id}/advance")
@@ -1114,6 +1559,605 @@ def delete_task(task_id: int, db: DBSession = Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
+# Task bank — ingestion, review queue, taxonomy, and answer-free task listing
+# (Session 19). Thin HTTP layer over server/ingestion + server/task_bank.
+# ---------------------------------------------------------------------------
+
+# Review-queue fields a reviewer may edit before committing a draft.
+_DRAFT_EDITABLE_KEYS = {
+    "title", "oge_task_number", "difficulty", "topic_slugs", "stem", "question",
+    "answer_format", "canonical_answer", "verify_kind", "verify_meta", "payload",
+}
+
+
+def _serialize_draft(draft: TaskDraft) -> dict:
+    """Full draft view for the review UI (includes the staged content, not the raw image bytes)."""
+    return {
+        "id": draft.id,
+        "source_kind": draft.source_kind,
+        "source_ref": draft.source_ref,
+        "status": draft.status,
+        "content_hash": draft.content_hash,
+        "dup_of_task_id": draft.dup_of_task_id,
+        "committed_task_id": draft.committed_task_id,
+        "has_image": draft.raw_blob is not None,
+        "draft": load_json(draft.draft_json, {}),
+        "warnings": load_json(draft.ingest_error, []),
+        "created_at": draft.created_at.isoformat() if draft.created_at else None,
+    }
+
+
+def _serialize_bank_task(task: Task, topics: list[dict] | None = None) -> dict:
+    """Answer-free summary of a bank task. The canonical answer is NEVER included."""
+    return {
+        "id": task.id,
+        "title": task.title,
+        "oge_task_number": task.oge_task_number,
+        "difficulty": task.difficulty,
+        "answer_format": task.answer_format,
+        "verify_kind": task.verify_kind,
+        "bank_status": task.bank_status,
+        "task_source": task.task_source,
+        "topics": topics if topics is not None else [],
+    }
+
+
+@app.post("/ingest/manual", status_code=201)
+def ingest_manual(payload: IngestManualRequest, db: DBSession = Depends(get_db)):
+    """Stages a manually entered task as a review draft (never a Task directly)."""
+    drafts = ingest(get_adapter("manual"), payload.model_dump(), db)
+    return [_serialize_draft(d) for d in drafts]
+
+
+@app.get("/bank/drafts")
+def list_drafts(status: str | None = None, db: DBSession = Depends(get_db)):
+    """Lists ingestion drafts, newest first, optionally filtered by status (e.g. needs_review)."""
+    query = db.query(TaskDraft)
+    if status:
+        query = query.filter(TaskDraft.status == status)
+    drafts = query.order_by(TaskDraft.id.desc()).all()
+    return [_serialize_draft(d) for d in drafts]
+
+
+def _get_draft_or_404(draft_id: int, db: DBSession) -> TaskDraft:
+    draft = db.query(TaskDraft).filter(TaskDraft.id == draft_id).first()
+    if not draft:
+        raise HTTPException(status_code=404, detail="Draft not found")
+    return draft
+
+
+@app.get("/bank/drafts/{draft_id}")
+def get_draft(draft_id: int, db: DBSession = Depends(get_db)):
+    """Returns one draft with its staged content for review."""
+    return _serialize_draft(_get_draft_or_404(draft_id, db))
+
+
+@app.patch("/bank/drafts/{draft_id}")
+def patch_draft(draft_id: int, body: dict, db: DBSession = Depends(get_db)):
+    """Applies reviewer edits to a draft's staged content (allowed fields only)."""
+    draft = _get_draft_or_404(draft_id, db)
+    if draft.status == "committed":
+        raise HTTPException(status_code=409, detail="Draft already committed")
+    data = load_json(draft.draft_json, {}) or {}
+    for key, value in (body or {}).items():
+        if key in _DRAFT_EDITABLE_KEYS:
+            data[key] = value
+    draft.draft_json = dump_json(data)
+    if "topic_slugs" in data:
+        draft.proposed_topic_slugs = dump_json(data.get("topic_slugs") or [])
+    db.commit()
+    return _serialize_draft(draft)
+
+
+@app.post("/bank/drafts/{draft_id}/commit", status_code=201)
+def commit_draft_endpoint(draft_id: int, payload: DraftCommitRequest, db: DBSession = Depends(get_db)):
+    """Promotes a reviewed draft into a published bank Task (idempotent)."""
+    draft = _get_draft_or_404(draft_id, db)
+    overrides = {k: v for k, v in (payload.overrides or {}).items() if k in _DRAFT_EDITABLE_KEYS}
+    task = commit_draft(draft, db, overrides=overrides)
+    return {"task_id": task.id, "draft_id": draft.id, "status": draft.status}
+
+
+@app.post("/bank/drafts/{draft_id}/reject")
+def reject_draft_endpoint(draft_id: int, db: DBSession = Depends(get_db)):
+    """Drops a draft from the review queue without creating a task."""
+    draft = _get_draft_or_404(draft_id, db)
+    reject_draft(draft, db)
+    return {"draft_id": draft.id, "status": draft.status}
+
+
+@app.get("/bank/drafts/{draft_id}/image")
+def get_draft_image(draft_id: int, db: DBSession = Depends(get_db)):
+    """Returns the original screenshot bytes staged with a draft, if any."""
+    draft = _get_draft_or_404(draft_id, db)
+    if not draft.raw_blob:
+        raise HTTPException(status_code=404, detail="No image for this draft")
+    return Response(content=draft.raw_blob, media_type="image/png")
+
+
+@app.get("/bank/topics")
+def list_bank_topics(db: DBSession = Depends(get_db)):
+    """Returns the topic taxonomy tree (flat, with parent_id) for tagging and filtering."""
+    topics = db.query(TaskTopic).order_by(TaskTopic.sort_order, TaskTopic.id).all()
+    return [
+        {
+            "id": t.id,
+            "slug": t.slug,
+            "title": t.title,
+            "parent_id": t.parent_id,
+            "oge_task_number": t.oge_task_number,
+            "sort_order": t.sort_order,
+            "meta": load_json(t.meta_json, {}),
+        }
+        for t in topics
+    ]
+
+
+@app.get("/bank/tasks")
+def list_bank_tasks(
+    oge_task_number: int | None = None,
+    difficulty: str | None = None,
+    topic_slug: str | None = None,
+    db: DBSession = Depends(get_db),
+):
+    """Lists published bank tasks (answer-free), filterable by number / difficulty / topic."""
+    query = db.query(Task).filter(Task.bank_status == "published")
+    if oge_task_number is not None:
+        query = query.filter(Task.oge_task_number == oge_task_number)
+    if difficulty:
+        query = query.filter(Task.difficulty == difficulty)
+    if topic_slug:
+        query = (
+            query.join(TaskTopicLink, TaskTopicLink.task_id == Task.id)
+            .join(TaskTopic, TaskTopic.id == TaskTopicLink.topic_id)
+            .filter(TaskTopic.slug == topic_slug)
+        )
+    tasks = query.order_by(Task.id.desc()).all()
+    result = []
+    for task in tasks:
+        topic_titles = [
+            {"slug": link.topic.slug, "title": link.topic.title, "is_primary": link.is_primary}
+            for link in task.topic_links
+            if link.topic is not None
+        ]
+        result.append(_serialize_bank_task(task, topic_titles))
+    return result
+
+
+@app.get("/bank/tasks/{task_id}/widget")
+def get_bank_task_widget(task_id: int, db: DBSession = Depends(get_db)):
+    """Returns the CLIENT-SAFE widget spec for dropping a bank task into a lesson (no answer)."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task_bank.task_to_widget(task)
+
+
+def _primary_topic_slug(task: Task) -> str | None:
+    """The task's primary topic slug (denormalized onto each attempt for cheap stats grouping)."""
+    links = task.topic_links or []
+    primary = next((l for l in links if l.is_primary), None)
+    link = primary or (links[0] if links else None)
+    return link.topic.slug if link and link.topic else None
+
+
+def _record_attempt(
+    db: DBSession,
+    identity: Identity | None,
+    task: Task,
+    answer,
+    correct: bool,
+    lesson_run_id: int | None,
+    scene_id: int | None,
+) -> None:
+    """Persists a graded answer against the student's roster identity. No-op for anonymous callers.
+
+    This is the single write that feeds both the student cabinet and the teacher dashboard, so it
+    snapshots oge_task_number/topic_slug/stars at grade time and never blocks the grade response.
+    """
+    if not (identity and identity.is_student and identity.subject_id):
+        return
+    stars = task_bank.reward_tenths_for(task) if correct else 0
+    answer_text = None if answer is None else str(answer)[:2000]
+    db.add(
+        TaskAttempt(
+            student_id=identity.subject_id,
+            task_id=task.id,
+            lesson_run_id=lesson_run_id,
+            scene_id=scene_id,
+            oge_task_number=task.oge_task_number,
+            topic_slug=_primary_topic_slug(task),
+            answer_text=answer_text,
+            is_correct=bool(correct),
+            stars_tenths=stars,
+        )
+    )
+    db.commit()
+
+
+@app.post("/bank/tasks/{task_id}/grade")
+def grade_bank_task(
+    task_id: int,
+    payload: BankGradeRequest,
+    identity: Identity | None = Depends(optional_identity),
+    db: DBSession = Depends(get_db),
+):
+    """Grades a student's answer server-side. Returns only correctness — never the answer.
+
+    When an authenticated student grades inside a live lesson, the attempt is persisted (with the
+    lesson_run_id/scene_id from the payload) so it shows up in their stats and the teacher dashboard.
+    """
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    correct = task_bank.grade_task_answer(task, payload.answer)
+    _record_attempt(db, identity, task, payload.answer, correct, payload.lesson_run_id, payload.scene_id)
+    return {"correct": correct}
+
+
+# ---------------------------------------------------------------------------
+# Task templates — parametric OGE variant builder
+# ---------------------------------------------------------------------------
+
+@app.get("/templates")
+def list_templates(
+    oge_task_number: int | None = None,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Lists published task templates, optionally filtered by OGE task number."""
+    from server.models import TaskTemplate
+    q = db.query(TaskTemplate).filter(TaskTemplate.status == "published")
+    if oge_task_number is not None:
+        q = q.filter(TaskTemplate.oge_task_number == oge_task_number)
+    templates = q.order_by(TaskTemplate.oge_task_number).all()
+    return [_serialize_template(t) for t in templates]
+
+
+@app.get("/templates/{template_id}")
+def get_template(
+    template_id: int,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Returns one template with its full slot definition."""
+    from server.models import TaskTemplate
+    t = db.query(TaskTemplate).filter(TaskTemplate.id == template_id).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Template not found")
+    return _serialize_template(t)
+
+
+@app.post("/templates/{template_id}/preview")
+def preview_template(
+    template_id: int,
+    payload: TemplatePreviewRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Renders a task variant without saving — for live preview in the editor UI."""
+    from server.models import TaskTemplate
+    t = db.query(TaskTemplate).filter(TaskTemplate.id == template_id).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Template not found")
+    tj = load_json(t.template_json, {})
+    return template_engine.preview(tj, payload.slot_values, payload.extra_text)
+
+
+@app.post("/templates/{template_id}/generate", status_code=201)
+def generate_from_template(
+    template_id: int,
+    payload: TemplateGenerateRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Creates a Task variant from a template + slot values and optionally adds it to a lesson.
+
+    Idempotent by content_hash — repeated calls with the same slots return the existing task.
+    Returns the widget spec (safe, no answer) plus the new task_id and content_hash.
+    Also returns already_in_lesson: true if the task was already present in the given lesson.
+    """
+    from server.models import TaskTemplate, LessonScene, LessonWidget
+    t = db.query(TaskTemplate).filter(TaskTemplate.id == template_id).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Template not found")
+
+    task = template_engine.generate_variant(db, t, payload.slot_values, payload.extra_text)
+    db.commit()
+    db.refresh(task)
+
+    widget_spec = task_bank.task_to_widget(task)
+    already_in_lesson = False
+
+    if payload.lesson_id:
+        lesson = _get_lesson_or_404(payload.lesson_id, db)
+        # Check dedup by content_hash across all widgets in this lesson
+        existing_task_ids = {
+            w.config_json and load_json(w.config_json, {}).get("task_id")
+            for scene in lesson.scenes
+            for w in scene.widgets
+        }
+        if task.id in existing_task_ids:
+            already_in_lesson = True
+        else:
+            # Add to the first scene (or create a new one if no scenes exist)
+            if not lesson.scenes:
+                scene = LessonScene(
+                    lesson_id=lesson.id,
+                    title="Задания",
+                    order_index=0,
+                    notes_text="",
+                )
+                db.add(scene)
+                db.flush()
+            else:
+                scene = sorted(lesson.scenes, key=lambda s: s.order_index)[0]
+
+            max_order = max((w.order_index for w in scene.widgets), default=-1)
+            widget = LessonWidget(
+                scene_id=scene.id,
+                widget_type=widget_spec["widget_type"],
+                title=widget_spec["title"],
+                order_index=max_order + 1,
+                config_json=dump_json(widget_spec["config"]),
+            )
+            db.add(widget)
+            db.commit()
+
+    return {
+        "task_id": task.id,
+        "content_hash": task.content_hash,
+        "already_in_lesson": already_in_lesson,
+        "widget": widget_spec,
+    }
+
+
+def _serialize_template(t) -> dict:
+    """Safe serialization of a TaskTemplate for client consumption."""
+    from server.lesson_mode import load_json as _lj
+    tj = _lj(t.template_json, {})
+    return {
+        "id": t.id,
+        "title": t.title,
+        "oge_task_number": t.oge_task_number,
+        "difficulty": t.difficulty or "easy",
+        "task_family": t.widget_type or "",
+        "slots": tj.get("slots", []),
+        "stem_template": tj.get("stem_template", ""),
+        "question": tj.get("question", ""),
+        "answer_format": tj.get("answer_format", ""),
+        "status": t.status,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Statistics — student cabinet ("что сделал / понял / выучил") & teacher drill-down
+#
+# Everything aggregates from task_attempts (denormalized at grade time) plus the live star totals
+# on lesson_participant_states, so a student's own /me/stats and the teacher's per-student view
+# share one shape and one code path (_student_stats).
+# ---------------------------------------------------------------------------
+
+# A topic counts as "learned" once the student has a real track record on it, not a lucky guess.
+_MASTERY_MIN_ATTEMPTS = 3
+_MASTERY_MIN_ACCURACY = 0.75
+
+
+def _accuracy(correct: int, attempts: int) -> float:
+    return round(correct / attempts, 3) if attempts else 0.0
+
+
+def _student_stats(db: DBSession, student: Student) -> dict:
+    """Per-student statistics: totals, breakdown by ОГЭ task number and topic, and a daily timeline.
+
+    Pure aggregation over the student's own rows — safe to expose to the student themselves and to
+    reuse for the teacher's drill-down. Done in Python (classroom-scale data) for readability.
+    """
+    attempts = db.query(TaskAttempt).filter(TaskAttempt.student_id == student.id).all()
+    total = len(attempts)
+    correct = sum(1 for a in attempts if a.is_correct)
+    unique_tasks = len({a.task_id for a in attempts if a.task_id})
+
+    by_oge: dict[int, dict] = {}
+    by_topic: dict[str, dict] = {}
+    timeline: dict[str, dict] = {}
+    for a in attempts:
+        ok = 1 if a.is_correct else 0
+        if a.oge_task_number is not None:
+            d = by_oge.setdefault(a.oge_task_number, {"attempts": 0, "correct": 0})
+            d["attempts"] += 1
+            d["correct"] += ok
+        if a.topic_slug:
+            d = by_topic.setdefault(a.topic_slug, {"attempts": 0, "correct": 0})
+            d["attempts"] += 1
+            d["correct"] += ok
+        if a.created_at:
+            day = a.created_at.date().isoformat()
+            d = timeline.setdefault(day, {"attempts": 0, "correct": 0})
+            d["attempts"] += 1
+            d["correct"] += ok
+
+    # Resolve topic titles in one query.
+    titles: dict[str, str] = {}
+    if by_topic:
+        for t in db.query(TaskTopic).filter(TaskTopic.slug.in_(list(by_topic.keys()))).all():
+            titles[t.slug] = t.title
+
+    by_oge_list = [
+        {"oge_task_number": k, "attempts": v["attempts"], "correct": v["correct"],
+         "accuracy": _accuracy(v["correct"], v["attempts"])}
+        for k, v in sorted(by_oge.items())
+    ]
+    by_topic_list = [
+        {"topic_slug": slug, "title": titles.get(slug, slug),
+         "attempts": v["attempts"], "correct": v["correct"],
+         "accuracy": _accuracy(v["correct"], v["attempts"]),
+         "mastered": v["attempts"] >= _MASTERY_MIN_ATTEMPTS
+                     and _accuracy(v["correct"], v["attempts"]) >= _MASTERY_MIN_ACCURACY}
+        for slug, v in sorted(by_topic.items(), key=lambda kv: -kv[1]["attempts"])
+    ]
+    timeline_list = [
+        {"date": day, "attempts": v["attempts"], "correct": v["correct"]}
+        for day, v in sorted(timeline.items())
+    ]
+
+    # Live star total + lessons attended come from participant state (one row per run the student joined).
+    pstates = (
+        db.query(LessonParticipantState)
+        .join(SessionModel, LessonParticipantState.session_id == SessionModel.id)
+        .filter(SessionModel.student_id == student.id)
+        .all()
+    )
+    stars_tenths = sum(p.stars_tenths or 0 for p in pstates)
+    lessons = len({p.lesson_run_id for p in pstates})
+
+    return {
+        "student": {"id": student.id, "name": student.name, "class_name": student.class_name},
+        "totals": {
+            "attempts": total,
+            "correct": correct,
+            "accuracy": _accuracy(correct, total),
+            "unique_tasks": unique_tasks,
+            "stars_tenths": stars_tenths,
+            "lessons": lessons,
+            "mastered_topics": sum(1 for t in by_topic_list if t["mastered"]),
+        },
+        "by_oge": by_oge_list,
+        "by_topic": by_topic_list,
+        "timeline": timeline_list,
+    }
+
+
+@app.get("/me/stats")
+def my_stats(identity: Identity = Depends(require_student), db: DBSession = Depends(get_db)):
+    """The signed-in student's own statistics window."""
+    student = db.query(Student).filter(Student.id == identity.subject_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Ученик не найден")
+    return _student_stats(db, student)
+
+
+@app.get("/teacher/students/{student_id}/stats")
+def teacher_student_stats(
+    student_id: int,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Teacher drill-down into one student — same shape as /me/stats, so the UI reuses one view."""
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Ученик не найден")
+    return _student_stats(db, student)
+
+
+@app.get("/teacher/overview")
+def teacher_overview(
+    class_name: str | None = None,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Class dashboard: per-student summary, class-wide ОГЭ/topic heatmaps, and an at-risk count.
+
+    A student is "at risk" if they have not engaged at all, or have a real track record that is
+    mostly wrong (>= 3 attempts under 50% correct) — the two signals a teacher acts on first.
+    """
+    norm = class_name.strip().upper() if class_name else None
+    roster = db.query(Student)
+    if norm:
+        roster = roster.filter(Student.class_name == norm)
+    students = roster.order_by(Student.class_name, Student.name).all()
+    ids = [s.id for s in students]
+
+    attempts = (
+        db.query(TaskAttempt).filter(TaskAttempt.student_id.in_(ids)).all() if ids else []
+    )
+    pstates = (
+        db.query(
+            SessionModel.student_id,
+            LessonParticipantState.lesson_run_id,
+            LessonParticipantState.stars_tenths,
+        )
+        .join(LessonParticipantState, LessonParticipantState.session_id == SessionModel.id)
+        .filter(SessionModel.student_id.in_(ids))
+        .all()
+        if ids
+        else []
+    )
+
+    per: dict[int, dict] = {sid: {"attempts": 0, "correct": 0, "stars": 0, "runs": set()} for sid in ids}
+    by_oge: dict[int, dict] = {}
+    by_topic: dict[str, dict] = {}
+    for a in attempts:
+        ok = 1 if a.is_correct else 0
+        p = per[a.student_id]
+        p["attempts"] += 1
+        p["correct"] += ok
+        if a.oge_task_number is not None:
+            d = by_oge.setdefault(a.oge_task_number, {"attempts": 0, "correct": 0})
+            d["attempts"] += 1
+            d["correct"] += ok
+        if a.topic_slug:
+            d = by_topic.setdefault(a.topic_slug, {"attempts": 0, "correct": 0})
+            d["attempts"] += 1
+            d["correct"] += ok
+    for student_id, lesson_run_id, stars in pstates:
+        p = per[student_id]
+        p["stars"] += stars or 0
+        p["runs"].add(lesson_run_id)
+
+    titles: dict[str, str] = {}
+    if by_topic:
+        for t in db.query(TaskTopic).filter(TaskTopic.slug.in_(list(by_topic.keys()))).all():
+            titles[t.slug] = t.title
+
+    student_rows = []
+    for s in students:
+        p = per[s.id]
+        acc = _accuracy(p["correct"], p["attempts"])
+        at_risk = p["attempts"] == 0 or (p["attempts"] >= 3 and acc < 0.5)
+        student_rows.append({
+            "id": s.id,
+            "name": s.name,
+            "class_name": s.class_name,
+            "attempts": p["attempts"],
+            "correct": p["correct"],
+            "accuracy": acc,
+            "stars_tenths": p["stars"],
+            "lessons": len(p["runs"]),
+            "last_seen": s.last_seen.isoformat() if s.last_seen else None,
+            "at_risk": at_risk,
+        })
+
+    total_attempts = sum(p["attempts"] for p in per.values())
+    total_correct = sum(p["correct"] for p in per.values())
+    active = [r for r in student_rows if r["attempts"] > 0]
+    avg_accuracy = round(sum(r["accuracy"] for r in active) / len(active), 3) if active else 0.0
+
+    return {
+        "class_name": norm,
+        "totals": {
+            "students": len(students),
+            "attempts": total_attempts,
+            "correct": total_correct,
+            "accuracy": _accuracy(total_correct, total_attempts),
+            "avg_accuracy": avg_accuracy,
+            "at_risk": sum(1 for r in student_rows if r["at_risk"]),
+        },
+        "students": student_rows,
+        "by_oge": [
+            {"oge_task_number": k, "attempts": v["attempts"], "correct": v["correct"],
+             "accuracy": _accuracy(v["correct"], v["attempts"])}
+            for k, v in sorted(by_oge.items())
+        ],
+        "by_topic": [
+            {"topic_slug": k, "title": titles.get(k, k), "attempts": v["attempts"],
+             "correct": v["correct"], "accuracy": _accuracy(v["correct"], v["attempts"])}
+            for k, v in sorted(by_topic.items(), key=lambda kv: -kv[1]["attempts"])
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Submission endpoints
 # ---------------------------------------------------------------------------
 
@@ -1168,7 +2212,11 @@ def get_submission_feedback(submission_id: int, db: DBSession = Depends(get_db))
 
 
 @app.get("/admin/sessions/{session_id}/submissions")
-def list_session_submissions(session_id: int, db: DBSession = Depends(get_db)):
+def list_session_submissions(
+    session_id: int,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
     """Returns all submissions for a session, ordered newest-first.
 
     Used by the admin dashboard to display full submission history for the
@@ -1217,7 +2265,7 @@ def get_session_status(session_id: int, db: DBSession = Depends(get_db)):
 # ---------------------------------------------------------------------------
 
 @app.get("/admin/stats")
-def admin_stats(db: DBSession = Depends(get_db)):
+def admin_stats(_teacher: Identity = Depends(require_teacher), db: DBSession = Depends(get_db)):
     """Returns a full snapshot for the admin dashboard.
 
     For every student who has an active session, returns their online status,
@@ -1293,7 +2341,11 @@ def admin_stats(db: DBSession = Depends(get_db)):
 
 
 @app.post("/admin/sessions/{session_id}/terminate", status_code=200)
-def terminate_session(session_id: int, db: DBSession = Depends(get_db)):
+def terminate_session(
+    session_id: int,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
     """Forcibly terminates a student's active session from the teacher dashboard.
 
     Sets status to 'terminated' — a distinct state from 'ended' (natural timer expiry)
@@ -1315,7 +2367,7 @@ def terminate_session(session_id: int, db: DBSession = Depends(get_db)):
 
 
 @app.get("/admin/export/csv")
-def export_csv(db: DBSession = Depends(get_db)):
+def export_csv(_teacher: Identity = Depends(require_teacher), db: DBSession = Depends(get_db)):
     """Exports all submissions from today as a UTF-8 CSV file.
 
     Columns: student_name, session_id, task_title, task_type,

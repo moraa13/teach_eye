@@ -474,6 +474,7 @@ def serialize_run(run: LessonRun) -> dict[str, Any]:
         "highest_unlocked_scene_index": run.highest_unlocked_scene_index,
         "scene_count": len(scenes),
         "total_widgets": total_widgets,
+        "access_code": run.access_code or "",
         "teacher_state": load_json(run.teacher_state_json, {}),
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "ended_at": run.ended_at.isoformat() if run.ended_at else None,

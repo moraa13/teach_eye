@@ -1,0 +1,25 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  *, *::before, *::after { box-sizing: border-box; }
+  body {
+    @apply bg-surface-50 text-surface-900 font-sans antialiased;
+    margin: 0;
+  }
+  :root {
+    --quiz-overlay-height: 420px;
+  }
+}
+
+@layer utilities {
+  .scrollbar-hide {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .scrollbar-hide::-webkit-scrollbar { display: none; }
+}
+
+/* React Flow overrides */
+.react-flow__renderer { background: transparent; }

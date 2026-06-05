@@ -1,21 +1,23 @@
 # [VIBE-CONTEXT]
-# Role: AI feedback and task-analysis engine for Teacher's Eye — wraps Gemini 1.5 Flash.
+# Role: AI feedback and task-analysis engine for Teacher's Eye — wraps Claude API.
 # State: Session 4 — added analyze_task() for multimodal task pre-analysis; student feedback
 #        now receives the pre-computed task analysis as context for sharper hints.
 # State: structured multimodal ingest — single JSON spec for a future step agent + teacher_summary.
 # Why: Isolating all LLM logic here keeps server/main.py clean and makes it trivial to
 #      swap models or add prompt versioning without touching routing code.
 
+import base64
 import io
 import json
 from dataclasses import dataclass
 
-import google.generativeai as genai
+import anthropic
 from PIL import Image
 
-from shared.config import GEMINI_API_KEY
+from shared.config import ANTHROPIC_API_KEY
 
 OGE_AGENT_SPEC_VERSION = "oge_agent_spec_v1"
+_CLAUDE_MODEL = "claude-opus-4-7"
 
 # ---------------------------------------------------------------------------
 # Prompts
@@ -75,19 +77,44 @@ _STRUCTURED_TASK_PROMPT_TEMPLATE = """Ты — опытный учитель и�
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-def _configure() -> None:
-    """Configures the Gemini client; raises ValueError if the key is missing."""
-    if GEMINI_API_KEY == "YOUR_GEMINI_API_KEY_HERE" or not GEMINI_API_KEY:
+
+def _client() -> anthropic.Anthropic:
+    """Returns a configured Anthropic client; raises ValueError if key is missing."""
+    if ANTHROPIC_API_KEY == "YOUR_ANTHROPIC_API_KEY_HERE" or not ANTHROPIC_API_KEY:
         raise ValueError(
-            "GEMINI_API_KEY is not set. "
+            "ANTHROPIC_API_KEY is not set. "
             "Replace the placeholder in shared/config.py before using the AI engine."
         )
-    genai.configure(api_key=GEMINI_API_KEY)
+    return anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
 
-def _image_from_bytes(image_bytes: bytes) -> Image.Image:
-    """Converts raw bytes to a PIL Image for Gemini multimodal input."""
-    return Image.open(io.BytesIO(image_bytes))
+def _image_source_from_bytes(image_bytes: bytes) -> dict:
+    """Builds an Anthropic image source block from raw bytes."""
+    with Image.open(io.BytesIO(image_bytes)) as image:
+        fmt = (image.format or "PNG").upper()
+    media_type = {
+        "PNG": "image/png",
+        "JPEG": "image/jpeg",
+        "JPG": "image/jpeg",
+        "WEBP": "image/webp",
+        "GIF": "image/gif",
+    }.get(fmt, "image/png")
+    return {
+        "type": "base64",
+        "media_type": media_type,
+        "data": base64.standard_b64encode(image_bytes).decode("utf-8"),
+    }
+
+
+def _extract_text_response(response: anthropic.types.Message) -> str:
+    """Extracts and joins text blocks from a Claude response."""
+    chunks: list[str] = []
+    for block in response.content:
+        if getattr(block, "type", None) == "text":
+            text = getattr(block, "text", "")
+            if text:
+                chunks.append(text)
+    return "\n".join(chunks).strip()
 
 
 def _extract_json_object(raw: str) -> dict:
@@ -105,17 +132,19 @@ def _extract_json_object(raw: str) -> dict:
     return json.loads(text)
 
 
-_REQUIRED_SPEC_ROOT_KEYS = frozenset({
-    "schema_version",
-    "exam_track",
-    "task_family",
-    "stem",
-    "question",
-    "answer_format",
-    "requires_attachments",
-    "payload",
-    "teacher_summary",
-})
+_REQUIRED_SPEC_ROOT_KEYS = frozenset(
+    {
+        "schema_version",
+        "exam_track",
+        "task_family",
+        "stem",
+        "question",
+        "answer_format",
+        "requires_attachments",
+        "payload",
+        "teacher_summary",
+    }
+)
 
 
 def _validate_spec_root(data: dict) -> str | None:
@@ -153,7 +182,7 @@ _EXTRACT_CATALOG_ID_PROMPTS: dict[str, str] = {
 
 
 def extract_catalog_problem_id(image_bytes: bytes, source: str) -> str | None:
-    """Calls Gemini vision to read catalog problem id from a screenshot.
+    """Calls Claude vision to read catalog problem id from a screenshot.
 
     ``source`` is one of: reshu_oge, kege, fipi.
 
@@ -163,14 +192,27 @@ def extract_catalog_problem_id(image_bytes: bytes, source: str) -> str | None:
     if not prompt:
         raise ValueError(f"Unknown task catalog source: {source!r}")
 
-    _configure()
-    model = genai.GenerativeModel(model_name="gemini-1.5-flash")
-    image = _image_from_bytes(image_bytes)
+    client = _client()
+    image_source = _image_source_from_bytes(image_bytes)
     try:
-        response = model.generate_content([image, prompt])
-        raw_text = (response.text or "").strip()
+        response = client.messages.create(
+            model=_CLAUDE_MODEL,
+            max_tokens=512,
+            cache_control={"type": "ephemeral"},
+            thinking={"type": "adaptive"},
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": image_source},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+        )
+        raw_text = _extract_text_response(response)
     except Exception as exc:
-        raise RuntimeError(f"Gemini extract_catalog_problem_id failed: {exc}") from exc
+        raise RuntimeError(f"Claude extract_catalog_problem_id failed: {exc}") from exc
 
     if not raw_text:
         return None
@@ -216,23 +258,36 @@ class StructuredAnalyzeOutcome:
 def analyze_task_structured(
     image_bytes: bytes, solution_code: str, task_family: str
 ) -> tuple[dict, str]:
-    """Calls Gemini; returns (spec_dict_without_teacher_summary, teacher_summary)."""
-    _configure()
-    model = genai.GenerativeModel(model_name="gemini-1.5-flash")
+    """Calls Claude; returns (spec_dict_without_teacher_summary, teacher_summary)."""
+    client = _client()
     prompt = _STRUCTURED_TASK_PROMPT_TEMPLATE.format(
         schema_version=OGE_AGENT_SPEC_VERSION,
         solution_code=solution_code or "(решение не указано)",
         task_family=task_family or "(не указан)",
     )
-    image = _image_from_bytes(image_bytes)
+    image_source = _image_source_from_bytes(image_bytes)
     try:
-        response = model.generate_content([image, prompt])
-        raw_text = (response.text or "").strip()
+        response = client.messages.create(
+            model=_CLAUDE_MODEL,
+            max_tokens=4000,
+            cache_control={"type": "ephemeral"},
+            thinking={"type": "adaptive"},
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": image_source},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+        )
+        raw_text = _extract_text_response(response)
     except Exception as exc:
-        raise RuntimeError(f"Gemini structured task call failed: {exc}") from exc
+        raise RuntimeError(f"Claude structured task call failed: {exc}") from exc
 
     if not raw_text:
-        raise RuntimeError("Gemini returned an empty response")
+        raise RuntimeError("Claude returned an empty response")
 
     try:
         root = _extract_json_object(raw_text)
@@ -262,12 +317,12 @@ def analyze_task_structured_or_fallback(
     try:
         spec_body, teacher_summary = analyze_task_structured(image_bytes, solution_code, task_family)
     except ValueError:
-        stub = "(анализ недоступен: ключ Gemini не настроен)"
+        stub = "(анализ недоступен: ключ Claude не настроен)"
         return StructuredAnalyzeOutcome(
             teacher_summary=stub,
             spec_json=None,
             spec_status="skipped",
-            spec_error="gemini_key_missing",
+            spec_error="claude_key_missing",
         )
     except RuntimeError as exc:
         msg = str(exc)
@@ -302,26 +357,40 @@ def analyze_task_structured_or_fallback(
 # Public API — task analysis
 # ---------------------------------------------------------------------------
 
+
 def analyze_task(image_bytes: bytes, solution_code: str) -> str:
-    """Sends the task screenshot + teacher's solution to Gemini for pre-analysis.
+    """Sends the task screenshot + teacher's solution to Claude for pre-analysis.
 
     Returns a structured string describing the task, the correct approach, and
     typical student mistakes. This is stored in tasks.ai_analysis and later
     injected as context into every student-feedback prompt for this task.
 
     Raises ValueError if the API key is not configured.
-    Raises RuntimeError on any Gemini API or network failure.
+    Raises RuntimeError on any Claude API or network failure.
     """
-    _configure()
+    client = _client()
     # [AI-INTERACTION] Multimodal call: image (task screenshot) + text (solution + prompt).
-    model = genai.GenerativeModel(model_name="gemini-1.5-flash")
     prompt = _ANALYSIS_PROMPT_TEMPLATE.format(solution_code=solution_code or "(решение не указано)")
-    image = _image_from_bytes(image_bytes)
+    image_source = _image_source_from_bytes(image_bytes)
     try:
-        response = model.generate_content([image, prompt])
-        return response.text.strip()
+        response = client.messages.create(
+            model=_CLAUDE_MODEL,
+            max_tokens=2500,
+            cache_control={"type": "ephemeral"},
+            thinking={"type": "adaptive"},
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": image_source},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+        )
+        return _extract_text_response(response)
     except Exception as exc:
-        raise RuntimeError(f"Gemini analyze_task call failed: {exc}") from exc
+        raise RuntimeError(f"Claude analyze_task call failed: {exc}") from exc
 
 
 def analyze_task_or_fallback(image_bytes: bytes, solution_code: str) -> str:
@@ -330,23 +399,24 @@ def analyze_task_or_fallback(image_bytes: bytes, solution_code: str) -> str:
     try:
         return analyze_task(image_bytes, solution_code)
     except ValueError:
-        return "(анализ недоступен: ключ Gemini не настроен)"
+        return "(анализ недоступен: ключ Claude не настроен)"
     except RuntimeError:
-        return "(анализ недоступен: ошибка сети или сервиса Gemini)"
+        return "(анализ недоступен: ошибка сети или сервиса Claude)"
 
 
 # ---------------------------------------------------------------------------
 # Public API — student feedback
 # ---------------------------------------------------------------------------
 
+
 def get_student_feedback(
     solution_text: str,
     task_type: str = "",
     task_analysis: str = "",
 ) -> str:
-    """Sends the student's solution to Gemini and returns a supportive teacher hint.
+    """Sends the student's solution to Claude and returns a supportive teacher hint.
 
-    task_analysis (pre-generated by analyze_task) is injected as context so Gemini
+    task_analysis (pre-generated by analyze_task) is injected as context so Claude
     already knows the task description, correct approach, and typical mistakes —
     this makes the hint significantly more targeted than a generic prompt.
 
@@ -354,20 +424,16 @@ def get_student_feedback(
     a Socratic, hint-only style so the student must still do the cognitive work.
 
     Raises ValueError if the API key has not been configured.
-    Raises RuntimeError on any Gemini API or network failure.
+    Raises RuntimeError on any Claude API or network failure.
     """
-    _configure()
+    client = _client()
     # [AI-INTERACTION] Single-turn generation with optional pre-analysis context.
-    model = genai.GenerativeModel(
-        model_name="gemini-1.5-flash",
-        system_instruction=_FEEDBACK_SYSTEM_PROMPT,
-    )
-
     task_context = f"Тип задания: {task_type}\n\n" if task_type else ""
     analysis_context = (
         f"Предварительный анализ задачи (описание, правильный подход, типичные ошибки):\n"
         f"{task_analysis}\n\n"
-        if task_analysis else ""
+        if task_analysis
+        else ""
     )
     prompt = (
         f"{task_context}"
@@ -376,10 +442,17 @@ def get_student_feedback(
     )
 
     try:
-        response = model.generate_content(prompt)
-        return response.text.strip()
+        response = client.messages.create(
+            model=_CLAUDE_MODEL,
+            max_tokens=900,
+            cache_control={"type": "ephemeral"},
+            thinking={"type": "adaptive"},
+            system=_FEEDBACK_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return _extract_text_response(response)
     except Exception as exc:
-        raise RuntimeError(f"Gemini API call failed: {exc}") from exc
+        raise RuntimeError(f"Claude API call failed: {exc}") from exc
 
 
 def get_feedback_or_fallback(
@@ -398,11 +471,11 @@ def get_feedback_or_fallback(
         return get_student_feedback(solution_text, task_type, task_analysis)
     except ValueError:
         return (
-            "⚠️ ИИ-подсказки временно недоступны: ключ Gemini не настроен. "
+            "⚠️ ИИ-подсказки временно недоступны: ключ Claude не настроен. "
             "Спроси учителя напрямую!"
         )
     except RuntimeError:
         return (
-            "⚠️ Не удалось получить подсказку от учителя — проблема с сетью или сервисом. "
+            "⚠️ Не удалось получить подсказку от учителя — проблема с сетью или сервисом Claude. "
             "Попробуй отправить решение ещё раз позже."
         )
