@@ -64,6 +64,7 @@ from server.models import (
     TaskDraft,
     TaskTopic,
     TaskTopicLink,
+    UiLabel,
     engine,
 )
 from server import task_bank
@@ -1792,7 +1793,9 @@ def grade_bank_task(
         raise HTTPException(status_code=404, detail="Task not found")
     correct = task_bank.grade_task_answer(task, payload.answer)
     _record_attempt(db, identity, task, payload.answer, correct, payload.lesson_run_id, payload.scene_id)
-    return {"correct": correct}
+    # [LOGIC-ANCHOR] oge_task_number is returned so the web client can pick the right
+    # ui_labels key (task.correct.N / task.incorrect.N) without a second fetch.
+    return {"correct": correct, "oge_task_number": task.oge_task_number}
 
 
 # ---------------------------------------------------------------------------
@@ -2411,3 +2414,27 @@ def export_csv(_teacher: Identity = Depends(require_teacher), db: DBSession = De
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# UI labels — DB-backed bundle for the web client (see shared/ui_labels.py).
+# ---------------------------------------------------------------------------
+
+@app.get("/labels")
+def get_labels_bundle(db: DBSession = Depends(get_db)):
+    """Returns the active UI labels bundle as { label_key: [variant0, variant1, ...] }.
+
+    The web client fetches this once at boot (web/src/i18n/labels.ts). Variants are
+    ordered by variant_idx so a stable seed always picks the same one. Empty bundle
+    is a valid response (web falls back to the raw key — visible-in-UI).
+    """
+    rows = (
+        db.query(UiLabel)
+        .filter(UiLabel.status == "active")
+        .order_by(UiLabel.label_key, UiLabel.variant_idx)
+        .all()
+    )
+    bundle: dict[str, list[str]] = {}
+    for row in rows:
+        bundle.setdefault(row.label_key, []).append(row.text)
+    return bundle

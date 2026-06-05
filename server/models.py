@@ -528,3 +528,26 @@ class TaskAttempt(Base):
 
     student = relationship("Student")
     task = relationship("Task")
+
+
+class UiLabel(Base):
+    """One variant of a user-facing UI label, keyed by event and variant index.
+
+    Filled once by the generator script (server/generate_labels.py) and read by the
+    web client via GET /labels at boot. status="active" rows are the live bundle;
+    "draft" rows are pending review; "retired" rows are kept for history/rollback.
+    """
+
+    __tablename__ = "ui_labels"
+    __table_args__ = (
+        Index("ix_ui_labels_key_status", "label_key", "status"),
+        UniqueConstraint("label_key", "variant_idx", "status", name="uq_ui_labels_key_variant_status"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    label_key = Column(String, nullable=False, index=True)         # e.g. "task.correct.3"
+    variant_idx = Column(Integer, nullable=False, default=0)       # 0..N-1
+    text = Column(Text, nullable=False)
+    status = Column(String, nullable=False, default="active")      # active | draft | retired
+    model = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
