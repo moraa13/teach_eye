@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { bankApi } from "../../api";
+import { t } from "../../i18n/labels";
 import type { Widget } from "../../types";
 
 type Props = {
@@ -24,17 +25,26 @@ export default function ShortAnswerCard({ widget, onCorrect, lessonRunId, sceneI
   const [answer, setAnswer] = useState("");
   const [state, setState] = useState<State>("idle");
   const [attempts, setAttempts] = useState(0);
+  const [phrase, setPhrase] = useState("");
 
   async function submit() {
     if (!answer.trim() || state === "loading" || state === "correct") return;
     setState("loading");
     try {
-      const { correct } = await bankApi.grade(cfg.task_id, answer.trim(), {
+      const res = await bankApi.grade(cfg.task_id, answer.trim(), {
         lesson_run_id: lessonRunId,
         scene_id: sceneId,
       });
-      setAttempts((a) => a + 1);
-      if (correct) {
+      const nextAttempt = attempts + 1;
+      setAttempts(nextAttempt);
+      const ogeNum = res.oge_task_number;
+      if (ogeNum != null) {
+        const key = res.correct ? `task.correct.${ogeNum}` : `task.incorrect.${ogeNum}`;
+        setPhrase(t(key, `${cfg.task_id}:${nextAttempt}`));
+      } else {
+        setPhrase("");
+      }
+      if (res.correct) {
         setState("correct");
         setTimeout(onCorrect, 1200);
       } else {
@@ -104,8 +114,8 @@ export default function ShortAnswerCard({ widget, onCorrect, lessonRunId, sceneI
             exit={{ opacity: 0 }}
             className="flex items-center gap-2 text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5"
           >
-            <span className="text-lg">✅</span>
-            Верно! Отличная работа.
+            <span className="text-lg">✓</span>
+            {phrase || "Верно"}
           </motion.div>
         )}
         {state === "wrong" && (
@@ -116,10 +126,8 @@ export default function ShortAnswerCard({ widget, onCorrect, lessonRunId, sceneI
             exit={{ opacity: 0 }}
             className="flex items-center gap-2 text-sm font-medium text-rose-700 bg-rose-50 rounded-xl px-4 py-2.5"
           >
-            <span className="text-lg">❌</span>
-            {attempts >= 2
-              ? "Попробуй ещё раз. Подумай о единицах измерения."
-              : "Неверно. Попробуй ещё раз."}
+            <span className="text-lg">✗</span>
+            {phrase || (attempts >= 2 ? "Попробуй ещё раз." : "Пока неверно — попробуй ещё.")}
           </motion.div>
         )}
       </AnimatePresence>

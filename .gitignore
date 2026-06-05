@@ -4,6 +4,7 @@ Thumbs.db
 .idea/
 .vscode/
 .cursor/
+.claude/
 
 # Python
 __pycache__/
@@ -66,3 +67,5 @@ AI-Engineering-Coach/
 # Claude Code / agent runtime artifacts
 .agents/
 skills-lock.json
+
+.claude/
