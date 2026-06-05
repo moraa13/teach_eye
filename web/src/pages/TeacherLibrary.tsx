@@ -3,9 +3,11 @@ import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import TeacherLayout from "../components/TeacherLayout";
 import TemplateEditor from "../components/TemplateEditor";
-import { lessonApi, runApi, templateApi } from "../api";
-import type { TaskTemplate, GenerateResult } from "../api";
+import { runApi } from "../api";
+import type { GenerateResult, TaskTemplate, TemplateSlot } from "../api";
 import type { Lesson, LessonRun } from "../types";
+import { useLessonsStore } from "../stores/lessons";
+import { useBankStore } from "../stores/bank";
 
 // ── constants ─────────────────────────────────────────────────────────────────
 
@@ -234,7 +236,7 @@ function TemplateCard({
         <span className={`text-[10px] border rounded px-1.5 py-0.5 ${DIFF_COLOR[template.difficulty] ?? ""}`}>
           {DIFF_LABEL[template.difficulty] ?? template.difficulty}
         </span>
-        <span className="text-[10px] text-surface-500">{template.slots.filter(s => s.type !== "computed").length} слотов</span>
+        <span className="text-[10px] text-surface-500">{template.slots.filter((s: TemplateSlot) => s.type !== "computed").length} слотов</span>
       </div>
       <button
         onClick={(e) => { e.stopPropagation(); onOpen(); }}
@@ -256,44 +258,33 @@ export default function TeacherLibrary() {
   const nav = useNavigate();
   const [tab, setTab] = useState<"lessons" | "tasks">("lessons");
 
-  // Lessons
-  const [lessons, setLessons]         = useState<Lesson[]>([]);
-  const [lessonLoad, setLessonLoad]   = useState(false);
-  const [creating, setCreating]       = useState(false);
-  const [selectedLesson, setSelectedLesson] = useState<Lesson | null>(null);
+  // Lessons from store
+  const { lessons, lessonsLoading, fetchLessons, createLesson } = useLessonsStore();
+  // Templates from store
+  const { templates, templatesLoading, fetchTemplates } = useBankStore();
 
-  // Templates
-  const [templates, setTemplates]     = useState<TaskTemplate[]>([]);
-  const [templateLoad, setTemplateLoad] = useState(false);
-  const [activeTemplate, setActiveTemplate] = useState<TaskTemplate | null>(null);
+  // Local UI state
+  const [creating, setCreating] = useState(false);
+  const [selectedLesson, setSelectedLesson] = useState<Lesson | null>(null);
+  const [activeTemplate, setActiveTemplate] = useState<(typeof templates)[number] | null>(null);
 
   // Launch overlay
-  const [launch, setLaunch]           = useState<LaunchState>({ phase: "idle" });
+  const [launch, setLaunch] = useState<LaunchState>({ phase: "idle" });
 
-  // Fetch lessons
+  // Fetch lessons on mount
   useEffect(() => {
-    setLessonLoad(true);
-    lessonApi.list()
-      .then((list) => { setLessons(list); })
-      .catch(() => {})
-      .finally(() => setLessonLoad(false));
-  }, []);
+    fetchLessons();
+  }, [fetchLessons]);
 
   // Fetch templates when Tasks tab is opened
   useEffect(() => {
-    if (tab !== "tasks") return;
-    if (templates.length > 0) return; // already loaded
-    setTemplateLoad(true);
-    templateApi.list()
-      .then(setTemplates)
-      .catch(() => {})
-      .finally(() => setTemplateLoad(false));
-  }, [tab]);
+    if (tab === "tasks") fetchTemplates();
+  }, [tab, fetchTemplates]);
 
   async function createEmptyLesson() {
     setCreating(true);
     try {
-      const lesson = await lessonApi.create({
+      const lesson = await createLesson({
         title: "Новый урок", topic: "", grade_band: "",
         scenes: [{ title: "Сцена 1", notes_text: "", widgets: [] }],
       });
@@ -357,7 +348,7 @@ export default function TeacherLibrary() {
         {/* ── LESSONS TAB ── */}
         {tab === "lessons" && (
           <div className="flex-1 overflow-auto p-5">
-            {lessonLoad ? (
+            {lessonsLoading ? (
               <div className="flex justify-center py-16">
                 <div className="w-7 h-7 border-2 border-brand-300 border-t-brand-500 rounded-full animate-spin" />
               </div>
@@ -416,7 +407,7 @@ export default function TeacherLibrary() {
                 </select>
               </div>
 
-              {templateLoad ? (
+              {templatesLoading ? (
                 <div className="flex justify-center py-12">
                   <div className="w-7 h-7 border-2 border-brand-300 border-t-brand-500 rounded-full animate-spin" />
                 </div>

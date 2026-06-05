@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { bankApi } from "../api";
 import { useBoardStore } from "../stores/board";
+import { useBankStore } from "../stores/bank";
 import type { BankTask } from "../types";
 
 const DIFF_LABELS: Record<string, string> = { easy: "Лёгкое", medium: "Среднее", hard: "Сложное" };
@@ -16,26 +16,22 @@ type Props = { open: boolean; onClose: () => void; onAddTask: (task: BankTask) =
 
 export default function BankSidebar({ open, onClose, onAddTask }: Props) {
   const { bankFilter, setBankFilter } = useBoardStore();
-  const [tasks, setTasks] = useState<BankTask[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { tasks, tasksLoading, tasksError, fetchTasks, setFilters } = useBankStore();
 
+  // Sync board filter to bank store filters (triggers re-fetch).
   useEffect(() => {
-    if (!open) return;
-    setLoading(true);
-    setError(null);
-    bankApi
-      .tasks({
-        oge_task_number: bankFilter.ogeNum ?? undefined,
-        difficulty: bankFilter.difficulty ?? undefined,
-      })
-      .then((data) => { setTasks(data); setError(null); })
-      .catch((e: unknown) => {
-        setTasks([]);
-        setError(e instanceof Error ? e.message : "Ошибка загрузки");
-      })
-      .finally(() => setLoading(false));
-  }, [open, bankFilter]);
+    if (bankFilter.ogeNum !== useBankStore.getState().filters.oge_task_number) {
+      setFilters({ oge_task_number: bankFilter.ogeNum });
+    }
+    if (bankFilter.difficulty !== useBankStore.getState().filters.difficulty) {
+      setFilters({ difficulty: bankFilter.difficulty });
+    }
+  }, [bankFilter, setFilters]);
+
+  // Fetch tasks when sidebar opens.
+  useEffect(() => {
+    if (open) fetchTasks();
+  }, [open, fetchTasks]);
 
   return (
     <AnimatePresence>
@@ -107,21 +103,21 @@ export default function BankSidebar({ open, onClose, onAddTask }: Props) {
 
           {/* Task list */}
           <div className="flex-1 overflow-y-auto scrollbar-hide p-3 space-y-2">
-            {loading && (
+            {tasksLoading && (
               <div className="flex justify-center py-8">
                 <div className="w-6 h-6 border-2 border-brand-300 border-t-brand-500 rounded-full animate-spin" />
               </div>
             )}
-            {!loading && error && (
+            {!tasksLoading && tasksError && (
               <div className="text-xs text-rose-600 bg-rose-50 rounded-xl px-3 py-2.5 mt-2">
                 <p className="font-medium mb-1">Ошибка подключения к бекенду</p>
-                <p className="text-rose-500 font-mono break-all">{error}</p>
+                <p className="text-rose-500 font-mono break-all">{tasksError}</p>
               </div>
             )}
-            {!loading && !error && tasks.length === 0 && (
+            {!tasksLoading && !tasksError && tasks.length === 0 && (
               <p className="text-sm text-surface-700 text-center py-8">Задачи не найдены</p>
             )}
-            {!loading && tasks.map((task) => (
+            {!tasksLoading && tasks.map((task) => (
               <motion.div key={task.id} layout className="rounded-xl border border-surface-200 bg-surface-50 hover:border-brand-400 hover:bg-white transition-all group">
                 <div
                   draggable
