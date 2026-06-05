@@ -18,6 +18,11 @@ from shared.config import ANTHROPIC_API_KEY
 
 OGE_AGENT_SPEC_VERSION = "oge_agent_spec_v1"
 _CLAUDE_MODEL = "claude-opus-4-7"
+# Cheap, fast model for BULK jobs (bank enrichment) — Opus would burn the credit ~15× faster.
+HAIKU_MODEL = "claude-haiku-4-5-20251001"
+# Mid-tier model for one-off content generation where copy quality matters (UI labels) —
+# vetted phrasing without Opus pricing.
+SONNET_MODEL = "claude-sonnet-4-5-20250929"
 
 # ---------------------------------------------------------------------------
 # Prompts
@@ -351,6 +356,105 @@ def analyze_task_structured_or_fallback(
         spec_status="ok",
         spec_error=None,
     )
+
+
+# ---------------------------------------------------------------------------
+# Public API — bank pedagogy enrichment (bulk, text-only, cheap model)
+# ---------------------------------------------------------------------------
+
+# Embeds the "Бережный Сократ" concept (docs/teaching_concept.md) as a cacheable system prompt.
+# Output is teacher-side context for get_student_feedback — so it states the METHOD and likely
+# mistakes, but NEVER the final answer (that would leak into student hints).
+_PEDAGOGY_SYSTEM_PROMPT = """Ты — добрый терпеливый учитель информатики (концепция «Бережный Сократ»). \
+По условию задачи ОГЭ ты готовишь ВНУТРЕННЮЮ методичку для системы подсказок: суть, ключевая идея \
+метода и типичные ошибки ученика 8–9 класса.
+
+Жёсткие правила:
+- НИКОГДА не пиши финальный ответ задачи (ни число, ни слово). Только метод и направление мысли.
+- Пиши тепло и просто, как для 14-летнего, но это текст для движка подсказок, не прямая речь ученику.
+- Будь конкретным и кратким.
+
+Верни РОВНО ОДИН JSON-объект, без markdown и текста вокруг:
+{
+  "essence": "суть задачи в 1–2 предложениях",
+  "key_idea": "ключевая идея верного метода одной фразой (без финального ответа)",
+  "typical_mistakes": ["3–5 типичных ошибок, каждая — короткая фраза"]
+}"""
+
+_PEDAGOGY_REQUIRED_KEYS = ("essence", "key_idea", "typical_mistakes")
+
+
+def generate_task_pedagogy(
+    stem: str,
+    question: str,
+    task_family: str = "",
+    solution_hint: str = "",
+    model: str = HAIKU_MODEL,
+) -> tuple[dict, Any]:
+    """Generates teacher-side pedagogy (essence / key idea / typical mistakes) for one task.
+
+    Text-only and cheap by design (Haiku) — built for bulk bank enrichment via enrich_bank.py.
+    The system prompt is sent as a cacheable block so repeated calls over the bank pay for it once.
+
+    Returns (data_dict, usage) where data has keys essence/key_idea/typical_mistakes.
+    Raises ValueError if the key is missing; RuntimeError on API/parse failure.
+    """
+    client = _client()
+    parts = [f"Условие:\n{stem or '(нет)'}"]
+    if question:
+        parts.append(f"Вопрос:\n{question}")
+    if task_family:
+        parts.append(f"Тип задания (task_family): {task_family}")
+    if solution_hint:
+        parts.append(f"Метод/шаги учителя (НЕ копируй ответ, используй для разбора ошибок):\n{solution_hint}")
+    user_text = "\n\n".join(parts)
+
+    try:
+        response = client.messages.create(
+            model=model,
+            max_tokens=900,
+            system=[
+                {
+                    "type": "text",
+                    "text": _PEDAGOGY_SYSTEM_PROMPT,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            messages=[{"role": "user", "content": user_text}],
+        )
+        raw_text = _extract_text_response(response)
+    except Exception as exc:
+        raise RuntimeError(f"Claude generate_task_pedagogy failed: {exc}") from exc
+
+    if not raw_text:
+        raise RuntimeError("Claude returned an empty response")
+
+    try:
+        data = _extract_json_object(raw_text)
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise RuntimeError(f"model_output_not_json:{exc}") from exc
+
+    if not isinstance(data, dict) or any(k not in data for k in _PEDAGOGY_REQUIRED_KEYS):
+        raise RuntimeError("invalid_pedagogy:missing_keys")
+    mistakes = data.get("typical_mistakes")
+    if not isinstance(mistakes, list) or not mistakes:
+        raise RuntimeError("invalid_pedagogy:typical_mistakes")
+
+    return data, getattr(response, "usage", None)
+
+
+def format_pedagogy(data: dict) -> str:
+    """Renders the pedagogy dict into the plain text stored in Task.ai_analysis."""
+    lines = [
+        f"Суть: {str(data.get('essence', '')).strip()}",
+        f"Ключевая идея: {str(data.get('key_idea', '')).strip()}",
+        "Типичные ошибки:",
+    ]
+    for m in data.get("typical_mistakes", []):
+        text = str(m).strip()
+        if text:
+            lines.append(f"- {text}")
+    return "\n".join(lines).strip()
 
 
 # ---------------------------------------------------------------------------
