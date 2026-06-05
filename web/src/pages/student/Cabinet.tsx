@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { authApi, meApi, runApi } from "../../api";
+import { authApi, runApi } from "../../api";
 import { useSessionStore } from "../../stores/session";
+import { useStatsStore } from "../../stores/stats";
 import StudentStatsView from "../../components/StudentStatsView";
-import type { StudentStats } from "../../types";
 
 /**
  * Student cabinet: the statistics window ("что сделал / понял / выучил") plus the
@@ -12,17 +12,17 @@ import type { StudentStats } from "../../types";
 export default function StudentCabinet() {
   const nav = useNavigate();
   const { auth, clearAuth, setStudent } = useSessionStore();
+  const { studentStats, fetchStudentStats } = useStatsStore();
   const name = auth?.profile.name ?? "Ученик";
   const className = auth?.profile.class_name ?? "";
 
-  const [stats, setStats] = useState<StudentStats | null>(null);
   const [code, setCode] = useState("");
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState("");
 
   useEffect(() => {
-    meApi.stats().then(setStats).catch(() => {});
-  }, []);
+    fetchStudentStats();
+  }, [fetchStudentStats]);
 
   function logout() {
     authApi.logout().catch(() => {});
@@ -94,8 +94,8 @@ export default function StudentCabinet() {
         <div>
           <h1 className="text-2xl font-bold text-surface-900 mb-1">Моя статистика</h1>
           <p className="text-surface-700 text-sm mb-4">Что ты решил, что понял и что выучил.</p>
-          {stats ? (
-            <StudentStatsView stats={stats} />
+          {studentStats ? (
+            <StudentStatsView stats={studentStats} />
           ) : (
             <p className="text-surface-700 text-sm py-8 text-center">Загрузка…</p>
           )}

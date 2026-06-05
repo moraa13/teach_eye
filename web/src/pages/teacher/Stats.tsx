@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import TeacherLayout from "../../components/TeacherLayout";
 import StudentStatsView from "../../components/StudentStatsView";
-import { authApi, teacherApi } from "../../api";
-import type { StudentStats, TeacherOverview, TeacherStudentRow } from "../../types";
+import { useRosterStore } from "../../stores/roster";
+import { useStatsStore } from "../../stores/stats";
+import type { StudentStats, TeacherStudentRow } from "../../types";
 
 function pct(x: number): string {
   return `${Math.round(x * 100)}%`;
@@ -32,40 +33,32 @@ function StatCard({ label, value }: { label: string; value: string }) {
 }
 
 export default function TeacherStats() {
-  const [classes, setClasses] = useState<string[]>([]);
-  const [className, setClassName] = useState("");
-  const [overview, setOverview] = useState<TeacherOverview | null>(null);
-  const [loading, setLoading] = useState(false);
+  const { classes, selectedClass, fetchClasses, setSelectedClass } = useRosterStore();
+  const { teacherOverview, teacherOverviewLoading, fetchTeacherOverview, fetchDrillDownStats } = useStatsStore();
 
   // Drill-down state.
   const [drill, setDrill] = useState<{ row: TeacherStudentRow; stats: StudentStats | null } | null>(null);
 
+  // Fetch classes on mount.
   useEffect(() => {
-    authApi.classes().then((r) => setClasses(r.classes)).catch(() => {});
-  }, []);
+    fetchClasses();
+  }, [fetchClasses]);
 
+  // Fetch overview when selected class changes.
   useEffect(() => {
-    setLoading(true);
-    teacherApi
-      .overview(className || undefined)
-      .then(setOverview)
-      .catch(() => setOverview(null))
-      .finally(() => setLoading(false));
-  }, [className]);
+    fetchTeacherOverview(selectedClass || undefined);
+  }, [selectedClass, fetchTeacherOverview]);
 
   async function openDrill(row: TeacherStudentRow) {
     setDrill({ row, stats: null });
-    try {
-      const stats = await teacherApi.studentStats(row.id);
-      setDrill({ row, stats });
-    } catch {
-      setDrill(null);
-    }
+    await fetchDrillDownStats(row.id);
+    const stats = useStatsStore.getState().drillDownStats;
+    setDrill({ row, stats });
   }
 
-  const t = overview?.totals;
+  const t = teacherOverview?.totals;
   // At-risk first, then by accuracy ascending — the teacher's triage order.
-  const students = (overview?.students ?? [])
+  const students = (teacherOverview?.students ?? [])
     .slice()
     .sort((a, b) => Number(b.at_risk) - Number(a.at_risk) || a.accuracy - b.accuracy);
 
@@ -74,8 +67,8 @@ export default function TeacherStats() {
       title="Статистика"
       actions={
         <select
-          value={className}
-          onChange={(e) => setClassName(e.target.value)}
+          value={selectedClass}
+          onChange={(e) => setSelectedClass(e.target.value)}
           className="px-3 py-1.5 rounded-xl border border-surface-200 focus:border-brand-400 focus:outline-none bg-white text-sm"
         >
           <option value="">Все классы</option>
@@ -86,7 +79,7 @@ export default function TeacherStats() {
       }
     >
       <div className="max-w-4xl mx-auto p-6 space-y-6">
-        {loading || !overview ? (
+        {teacherOverviewLoading || !teacherOverview ? (
           <p className="text-surface-700 text-sm py-8 text-center">Загрузка…</p>
         ) : (
           <>
@@ -99,11 +92,11 @@ export default function TeacherStats() {
             </div>
 
             {/* Class OGE heatmap */}
-            {overview.by_oge.length > 0 && (
+            {teacherOverview.by_oge.length > 0 && (
               <div>
                 <h3 className="text-sm font-semibold text-surface-900 mb-2">По заданиям ОГЭ (класс)</h3>
                 <div className="flex flex-wrap gap-2">
-                  {overview.by_oge.map((o) => (
+                  {teacherOverview.by_oge.map((o) => (
                     <div
                       key={o.oge_task_number}
                       className={`rounded-xl px-3 py-2 text-center ${accChip(o.accuracy, o.attempts)}`}
