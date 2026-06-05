@@ -23,7 +23,7 @@ export default function GraphPaths({ widget, lessonRunId, sceneId, onCorrect }: 
   const nodes = cfg.nodes ?? [];
   const edges = cfg.edges ?? [];
   const [counts, setCounts] = useState<Record<string, string>>({});
-  const { state, submit, reset } = useGrade(cfg.task_id, {
+  const { state, phrase, submit, reset } = useGrade(cfg.task_id, {
     lesson_run_id: lessonRunId,
     scene_id: sceneId,
   });
@@ -124,13 +124,13 @@ export default function GraphPaths({ widget, lessonRunId, sceneId, onCorrect }: 
       </div>
 
       {state === "correct" ? (
-        <div className="text-center text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5">✅ Верно — {counts[cfg.target]} путей!</div>
+        <div className="text-center text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5"><span className="mr-1">✓</span>{phrase || `Верно — ${counts[cfg.target]} путей`}</div>
       ) : (
         <button onClick={check} disabled={state === "loading" || !counts[cfg.target]} className="w-full py-2.5 rounded-xl bg-brand-500 text-white font-semibold hover:bg-brand-600 disabled:opacity-40">
           {state === "loading" ? "Проверяем…" : `Проверить (у точки ${cfg.target})`}
         </button>
       )}
-      {state === "wrong" && <p className="text-center text-sm text-rose-600">Пока неверно — у каждой точки сумма путей входящих стрелок.</p>}
+      {state === "wrong" && <p className="text-center text-sm text-rose-600">{phrase || "Пока неверно — попробуй ещё."}</p>}
     </div>
   );
 }

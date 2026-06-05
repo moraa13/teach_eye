@@ -74,7 +74,19 @@ export const bankApi = {
   widget: (taskId: number) => api.get<WidgetSpec>(`/bank/tasks/${taskId}/widget`),
   // ctx ties the attempt to a live lesson (so it shows in stats with run/scene attribution).
   grade: (taskId: number, answer: unknown, ctx?: { lesson_run_id?: number; scene_id?: number }) =>
-    api.post<{ correct: boolean }>(`/bank/tasks/${taskId}/grade`, { answer, ...ctx }),
+    api.post<{ correct: boolean; oge_task_number: number | null }>(
+      `/bank/tasks/${taskId}/grade`,
+      { answer, ...ctx },
+    ),
+};
+
+// ── UI labels (DB-backed microcopy bundle) ────────────────────────────────────
+//
+// Loaded once at boot from /labels and consumed via web/src/i18n/labels.ts::t().
+// The bundle maps label_key → ordered list of variant strings.
+
+export const labelsApi = {
+  bundle: () => api.get<Record<string, string[]>>("/labels"),
 };
 
 // ── Me (student cabinet) ─────────────────────────────────────────────────────────

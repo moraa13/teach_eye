@@ -16,7 +16,7 @@ export default function OrderDrag({ widget, lessonRunId, sceneId, onCorrect }: W
   const items = cfg.items ?? [];
   const byLabel = new Map(items.map((it) => [it.label, it.text]));
   const [order, setOrder] = useState<string[]>([]);
-  const { state, submit, reset } = useGrade(cfg.task_id, {
+  const { state, phrase, submit, reset } = useGrade(cfg.task_id, {
     lesson_run_id: lessonRunId,
     scene_id: sceneId,
   });
@@ -99,7 +99,7 @@ export default function OrderDrag({ widget, lessonRunId, sceneId, onCorrect }: W
 
       {/* Controls */}
       {state === "correct" ? (
-        <div className="text-center text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5">✅ Верно!</div>
+        <div className="text-center text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5"><span className="mr-1">✓</span>{phrase || "Верно"}</div>
       ) : (
         <div className="flex gap-2">
           <button
@@ -114,7 +114,7 @@ export default function OrderDrag({ widget, lessonRunId, sceneId, onCorrect }: W
           </button>
         </div>
       )}
-      {state === "wrong" && <p className="text-center text-sm text-rose-600">Порядок неверный — попробуй иначе.</p>}
+      {state === "wrong" && <p className="text-center text-sm text-rose-600">{phrase || "Порядок неверный — попробуй иначе."}</p>}
     </div>
   );
 }

@@ -19,7 +19,7 @@ export default function TextVolumePick({ widget, lessonRunId, sceneId, onCorrect
   const cfg = widget.config as unknown as Cfg;
   const words = cfg.words ?? [];
   const [picked, setPicked] = useState<string | null>(null);
-  const { state, submit, reset } = useGrade(cfg.task_id, {
+  const { state, phrase, submit, reset } = useGrade(cfg.task_id, {
     lesson_run_id: lessonRunId,
     scene_id: sceneId,
   });
@@ -68,11 +68,11 @@ export default function TextVolumePick({ widget, lessonRunId, sceneId, onCorrect
 
       {state === "correct" && (
         <p className="text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5">
-          ✅ Верно!
+          <span className="mr-1">✓</span>{phrase || "Верно"}
         </p>
       )}
       {state === "wrong" && (
-        <p className="text-sm text-rose-600">Не то слово — посчитай длину по байтам и попробуй ещё.</p>
+        <p className="text-sm text-rose-600">{phrase || "Не то слово — попробуй ещё."}</p>
       )}
     </div>
   );

@@ -25,7 +25,7 @@ export default function BinaryGame({ widget, lessonRunId, sceneId, onCorrect }: 
   const [on, setOn] = useState<Record<number, boolean>>({});
   const formed = positions.reduce((sum, p) => sum + (on[p] ? 2 ** p : 0), 0);
 
-  const { state, submit, reset } = useGrade(cfg.task_id, {
+  const { state, phrase, submit, reset } = useGrade(cfg.task_id, {
     lesson_run_id: lessonRunId,
     scene_id: sceneId,
   });
@@ -97,7 +97,7 @@ export default function BinaryGame({ widget, lessonRunId, sceneId, onCorrect }: 
           animate={{ opacity: 1, y: 0 }}
           className="flex items-center justify-center gap-2 text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5"
         >
-          ✅ Верно! {target} = {formed.toString(2)}₂
+          <span className="mr-1">✓</span>{phrase || `Верно — ${target} = ${formed.toString(2)}₂`}
         </motion.div>
       ) : (
         <button
@@ -109,7 +109,7 @@ export default function BinaryGame({ widget, lessonRunId, sceneId, onCorrect }: 
         </button>
       )}
       {state === "wrong" && (
-        <p className="text-center text-sm text-rose-600">Пока не то — попробуй другой набор разрядов.</p>
+        <p className="text-center text-sm text-rose-600">{phrase || "Пока не то — попробуй ещё."}</p>
       )}
     </div>
   );

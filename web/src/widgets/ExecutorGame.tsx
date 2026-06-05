@@ -54,7 +54,7 @@ export default function ExecutorGame({ widget, lessonRunId, sceneId, onCorrect }
   const [program, setProgram] = useState<string>("");
   const value = history[history.length - 1];
 
-  const { state, submit, reset } = useGrade(cfg.task_id, {
+  const { state, phrase, submit, reset } = useGrade(cfg.task_id, {
     lesson_run_id: lessonRunId,
     scene_id: sceneId,
   });
@@ -114,14 +114,14 @@ export default function ExecutorGame({ widget, lessonRunId, sceneId, onCorrect }
         <button onClick={undo} disabled={history.length <= 1} className="px-3 py-2 rounded-xl border border-surface-200 text-surface-700 text-sm hover:bg-surface-50 disabled:opacity-40">↶ Отменить</button>
         <button onClick={resetAll} className="px-3 py-2 rounded-xl border border-surface-200 text-surface-700 text-sm hover:bg-surface-50">Сброс</button>
         {state === "correct" ? (
-          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex-1 text-center text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-3 py-2">✅ Верно!</motion.div>
+          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex-1 text-center text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-3 py-2"><span className="mr-1">✓</span>{phrase || "Верно"}</motion.div>
         ) : (
           <button onClick={check} disabled={state === "loading"} className="flex-1 py-2 rounded-xl bg-brand-500 text-white font-semibold hover:bg-brand-600 disabled:opacity-40">
             {state === "loading" ? "Проверяем…" : "Проверить"}
           </button>
         )}
       </div>
-      {state === "wrong" && <p className="text-center text-sm text-rose-600">Пока не {target} — попробуй другую последовательность.</p>}
+      {state === "wrong" && <p className="text-center text-sm text-rose-600">{phrase || `Пока не ${target} — попробуй ещё.`}</p>}
     </div>
   );
 }

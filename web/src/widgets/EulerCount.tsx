@@ -29,7 +29,7 @@ export default function EulerCount({ widget, lessonRunId, sceneId, onCorrect }: 
   const cfg = widget.config as unknown as Cfg;
   const k = cfg.known ?? {};
   const [val, setVal] = useState("");
-  const { state, submit, reset } = useGrade(cfg.task_id, { lesson_run_id: lessonRunId, scene_id: sceneId });
+  const { state, phrase, submit, reset } = useGrade(cfg.task_id, { lesson_run_id: lessonRunId, scene_id: sceneId });
 
   async function check() {
     if (!val.trim()) return;
@@ -47,7 +47,9 @@ export default function EulerCount({ widget, lessonRunId, sceneId, onCorrect }: 
     <>
       {state === "correct" ? (
         <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
-          className="text-center text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5">✅ Верно — {val}!</motion.div>
+          className="text-center text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5">
+          <span className="mr-1">✓</span>{phrase || `Верно — ${val}`}
+        </motion.div>
       ) : (
         <div className="flex gap-2">
           <input inputMode="numeric" value={val}
@@ -59,7 +61,11 @@ export default function EulerCount({ widget, lessonRunId, sceneId, onCorrect }: 
             className="px-5 rounded-xl bg-brand-500 text-white font-semibold hover:bg-brand-600 disabled:opacity-40">{state === "loading" ? "…" : "→"}</button>
         </div>
       )}
-      {state === "wrong" && <p className="text-center text-sm text-rose-600">Неверно — используй формулу включений-исключений.</p>}
+      {state === "wrong" && (
+        <p className="text-center text-sm text-rose-600">
+          {phrase || "Попробуй ещё раз — посмотри на условие."}
+        </p>
+      )}
     </>
   );
 
