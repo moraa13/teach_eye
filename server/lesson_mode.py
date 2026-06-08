@@ -18,6 +18,8 @@ from server.models import (
     LessonRun,
     LessonScene,
     LessonWidget,
+    Session as SessionModel,
+    Student,
 )
 
 
@@ -401,6 +403,184 @@ def serialize_lesson(lesson: Lesson) -> dict[str, Any]:
     }
 
 
+def materialize_scenes_from_board(lesson: Lesson, db) -> list[dict[str, Any]]:
+    """Projects the teacher's board canvas into lesson scenes with widgets.
+
+    Supports two formats:
+    - New (per-scene blobs): each scene has its own layout.board with task nodes.
+    - Legacy (single blob): all nodes in scenes[0].layout.board, grouped by sceneId.
+
+    Returns a list of scene payloads ready for the run snapshot.
+    """
+    from server.task_bank import task_to_widget
+    from server.models import Task
+
+    if not lesson.scenes:
+        return []
+
+    sorted_scenes = sorted(lesson.scenes, key=lambda s: (s.order_index, s.id))
+
+    # Check if new format: each scene has its own board blob with task nodes
+    is_new_format = False
+    for scene in sorted_scenes:
+        layout = load_json(scene.layout_json, {})
+        board = layout.get("board", {}) if isinstance(layout, dict) else {}
+        nodes = board.get("nodes", []) if isinstance(board, dict) else []
+        if any((n.get("data") or {}).get("kind") == "task" for n in nodes if isinstance(n, dict)):
+            is_new_format = True
+            break
+
+    widget_id_counter = 1
+    result = []
+
+    if is_new_format:
+        # New format: per-scene blobs
+        for scene in sorted_scenes:
+            layout = load_json(scene.layout_json, {})
+            board = layout.get("board", {}) if isinstance(layout, dict) else {}
+            nodes = board.get("nodes", []) if isinstance(board, dict) else []
+            edges = board.get("edges", []) if isinstance(board, dict) else []
+
+            task_nodes = [
+                n for n in nodes
+                if isinstance(n, dict)
+                and (n.get("data") or {}).get("kind") == "task"
+                and (n.get("data") or {}).get("target") != "board"
+            ]
+
+            widgets = []
+            node_to_widget_id: dict[str, int] = {}
+            for task_node in task_nodes:
+                task_data = (task_node.get("data") or {}).get("task", {})
+                task_id = task_data.get("id") if isinstance(task_data, dict) else None
+                if not task_id:
+                    continue
+                task = db.get(Task, int(task_id))
+                if not task:
+                    continue
+                widget = task_to_widget(task)
+                widget["id"] = widget_id_counter
+                node_to_widget_id[task_node["id"]] = widget["id"]
+                widget_id_counter += 1
+                widgets.append(widget)
+
+            text_nodes = [
+                n for i, n in enumerate(nodes)
+                if isinstance(n, dict)
+                and (n.get("data") or {}).get("kind") == "text"
+            ]
+            text_nodes_with_index = [
+                (i, n) for i, n in enumerate(nodes)
+                if isinstance(n, dict)
+                and (n.get("data") or {}).get("kind") == "text"
+            ]
+
+            text_blocks = []
+            for order_i, text_node in text_nodes_with_index:
+                text_node_id = text_node.get("id", "") or f"tb-{order_i}"
+                text_data = text_node.get("data") or {}
+                connected_widget_ids = []
+                for edge in edges:
+                    if not isinstance(edge, dict):
+                        continue
+                    if edge.get("source") == text_node_id:
+                        target_id = edge.get("target", "")
+                        if target_id in node_to_widget_id:
+                            edge_data = edge.get("data") or {}
+                            connected_widget_ids.append((edge_data.get("order_in_scene", 999), node_to_widget_id[target_id]))
+                connected_widget_ids.sort(key=lambda x: x[0])
+
+                connected_image_urls = []
+                for edge in edges:
+                    if not isinstance(edge, dict):
+                        continue
+                    if edge.get("source") == text_node_id:
+                        target_id = edge.get("target", "")
+                        target_node = next((n for n in nodes if isinstance(n, dict) and n.get("id") == target_id), None)
+                        if target_node and (target_node.get("data") or {}).get("kind") == "image":
+                            img_data = target_node.get("data") or {}
+                            url = img_data.get("url", "")
+                            if url:
+                                connected_image_urls.append(url)
+
+                block = {
+                    "id": text_node_id,
+                    "text": text_data.get("text", ""),
+                    "variant": text_data.get("variant", "paragraph"),
+                    "order_index": order_i,
+                    "widget_ids": [wid for _, wid in connected_widget_ids],
+                }
+                if text_data.get("reveal"):
+                    block["reveal"] = True
+                    block["reveal_delay_ms"] = text_data.get("reveal_delay_ms", 2000)
+                if connected_image_urls:
+                    block["images"] = connected_image_urls
+                text_blocks.append(block)
+
+            result.append({
+                "id": scene.id,
+                "title": scene.title,
+                "scene_type": scene.scene_type or "board",
+                "order_index": scene.order_index,
+                "layout": {},
+                "notes_text": scene.notes_text or "",
+                "widgets": widgets,
+                "text_blocks": text_blocks,
+            })
+    else:
+        # Legacy format: single blob in scenes[0]
+        first_scene = sorted_scenes[0]
+        layout = load_json(first_scene.layout_json, {})
+        board = layout.get("board", {}) if isinstance(layout, dict) else {}
+        nodes = board.get("nodes", []) if isinstance(board, dict) else []
+
+        scene_nodes = [n for n in nodes if isinstance(n, dict) and (n.get("data") or {}).get("kind") == "scene"]
+        task_nodes = [
+            n for n in nodes
+            if isinstance(n, dict)
+            and (n.get("data") or {}).get("kind") == "task"
+            and (n.get("data") or {}).get("sceneId")
+            and (n.get("data") or {}).get("target") != "board"
+        ]
+
+        scene_nodes_sorted = sorted(
+            scene_nodes,
+            key=lambda n: ((n.get("data") or {}).get("order_index", 0), n.get("id", "")),
+        )
+
+        for scene_node in scene_nodes_sorted:
+            scene_data = scene_node.get("data", {})
+            scene_id_str = scene_node.get("id", "")
+            tasks_for_scene = [t for t in task_nodes if (t.get("data") or {}).get("sceneId") == scene_id_str]
+
+            widgets = []
+            for task_node in tasks_for_scene:
+                task_data = (task_node.get("data") or {}).get("task", {})
+                task_id = task_data.get("id") if isinstance(task_data, dict) else None
+                if not task_id:
+                    continue
+                task = db.get(Task, int(task_id))
+                if not task:
+                    continue
+                widget = task_to_widget(task)
+                widget["id"] = widget_id_counter
+                widget_id_counter += 1
+                widgets.append(widget)
+
+            result.append({
+                "id": hash(scene_id_str) % (10**9),
+                "node_id": scene_id_str,
+                "title": scene_data.get("label", "Сцена"),
+                "scene_type": "board",
+                "order_index": scene_data.get("order_index", 0),
+                "layout": {},
+                "notes_text": "",
+                "widgets": widgets,
+            })
+
+    return result
+
+
 def serialize_run_lesson(run: LessonRun) -> dict[str, Any]:
     """Returns the frozen lesson snapshot for a run, falling back to the current lesson rows."""
     snapshot = load_json(run.lesson_snapshot_json, None)
@@ -432,10 +612,78 @@ def serialize_code_run(code_run: CodeRun, lesson_payload: dict[str, Any] | None 
     }
 
 
-def serialize_participant(participant: LessonParticipantState) -> dict[str, Any]:
+def _calculate_homework_bonus(db: Any, student_id: int, current_run_id: int) -> int:
+    """Calculates display-only homework bonus tenths for a student in the current run.
+
+    Looks at all completed homework runs for the student's class that are NOT the current run,
+    and sums up the stars earned from homework scenes.
+    """
+    student = db.get(Student, student_id)
+    if not student:
+        return 0
+
+    class_name = student.class_name
+    if not class_name:
+        return 0
+
+    homework_runs = (
+        db.query(LessonRun)
+        .filter(
+            LessonRun.class_name == class_name,
+            LessonRun.id != current_run_id,
+            LessonRun.status == "ended",
+        )
+        .all()
+    )
+
+    total_bonus = 0
+    for run in homework_runs:
+        snapshot = load_json(run.lesson_snapshot_json, {})
+        scenes = snapshot.get("scenes", [])
+        homework_scenes = [s for s in scenes if isinstance(s, dict) and s.get("scene_type") == "homework"]
+        if not homework_scenes:
+            continue
+
+        student_sessions = (
+            db.query(SessionModel.id)
+            .filter(SessionModel.student_id == student_id)
+            .all()
+        )
+        session_ids = [s.id for s in student_sessions]
+        if not session_ids:
+            continue
+
+        participant = (
+            db.query(LessonParticipantState)
+            .filter(
+                LessonParticipantState.lesson_run_id == run.id,
+                LessonParticipantState.session_id.in_(session_ids),
+            )
+            .first()
+        )
+        if not participant:
+            continue
+
+        progress = load_json(participant.progress_json, {})
+        for hs in homework_scenes:
+            scene_id = str(hs.get("id", ""))
+            scene_progress = progress.get(scene_id, {})
+            for w_state in scene_progress.values():
+                if isinstance(w_state, dict) and w_state.get("completed"):
+                    total_bonus += 2
+
+    return total_bonus
+
+
+def serialize_participant(participant: LessonParticipantState, db: Any = None, current_run_id: int | None = None) -> dict[str, Any]:
     """Returns the teacher-facing state snapshot for one student inside a lesson run."""
     session = participant.session
     student = session.student if session else None
+
+    homework_bonus = 0
+    if db and student and current_run_id:
+        homework_bonus = _calculate_homework_bonus(db, student.id, current_run_id)
+
     return {
         "session_id": participant.session_id,
         "student_id": student.id if student else None,
@@ -444,16 +692,19 @@ def serialize_participant(participant: LessonParticipantState) -> dict[str, Any]
         "current_scene_index": participant.current_scene_index,
         "highest_unlocked_scene_index": participant.highest_unlocked_scene_index,
         "stars_tenths": participant.stars_tenths,
+        "homework_bonus_tenths": homework_bonus,
         "activity_points": participant.activity_points,
         "preview": load_json(participant.preview_json, {}),
         "progress": load_json(participant.progress_json, {}),
         "progress_version": participant.progress_version,
         "last_event_at": participant.last_event_at.isoformat() if participant.last_event_at else None,
         "last_preview_at": participant.last_preview_at.isoformat() if participant.last_preview_at else None,
+        "is_guest": bool(participant.is_guest),
+        "claimed_by_student_id": participant.claimed_by_student_id,
     }
 
 
-def serialize_run(run: LessonRun) -> dict[str, Any]:
+def serialize_run(run: LessonRun, db: Any = None) -> dict[str, Any]:
     """Returns a run snapshot with lesson summary and all participant tiles."""
     participants = sorted(
         run.participants,
@@ -478,5 +729,7 @@ def serialize_run(run: LessonRun) -> dict[str, Any]:
         "teacher_state": load_json(run.teacher_state_json, {}),
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "ended_at": run.ended_at.isoformat() if run.ended_at else None,
-        "participants": [serialize_participant(participant) for participant in participants],
+        "live_comment": run.live_comment,
+        "quiz": load_json(run.quiz_json, None),
+        "participants": [serialize_participant(p, db=db, current_run_id=run.id) for p in participants],
     }

@@ -3,22 +3,20 @@ import { bankApi, templateApi } from "../api";
 import type { BankTask, BankTopic } from "../types";
 import type { TaskTemplate } from "../api";
 
-// Cache TTL: 60 seconds. After this, the next fetch will hit the network again.
 const CACHE_TTL_MS = 60_000;
 
 type BankFilters = {
   oge_task_number: number | null;
   difficulty: string | null;
+  q: string;
 };
 
 type BankStore = {
-  // Data
   tasks: BankTask[];
   topics: BankTopic[];
   templates: TaskTemplate[];
   filters: BankFilters;
 
-  // Loading state
   tasksLoading: boolean;
   topicsLoading: boolean;
   templatesLoading: boolean;
@@ -26,18 +24,16 @@ type BankStore = {
   topicsError: string | null;
   templatesError: string | null;
 
-  // Cache timestamps
   tasksFetchedAt: number | null;
   topicsFetchedAt: number | null;
   templatesFetchedAt: number | null;
 
-  // Actions
   fetchTasks: (force?: boolean) => Promise<void>;
   fetchTopics: (force?: boolean) => Promise<void>;
   fetchTemplates: (force?: boolean) => Promise<void>;
   setFilters: (f: Partial<BankFilters>) => void;
+  deleteTask: (id: number) => Promise<void>;
 
-  // Cache control
   isTasksStale: () => boolean;
   isTopicsStale: () => boolean;
   isTemplatesStale: () => boolean;
@@ -47,11 +43,10 @@ type BankStore = {
 };
 
 export const useBankStore = create<BankStore>((set, get) => ({
-  // Initial state
   tasks: [],
   topics: [],
   templates: [],
-  filters: { oge_task_number: null, difficulty: null },
+  filters: { oge_task_number: null, difficulty: null, q: "" },
 
   tasksLoading: false,
   topicsLoading: false,
@@ -64,7 +59,6 @@ export const useBankStore = create<BankStore>((set, get) => ({
   topicsFetchedAt: null,
   templatesFetchedAt: null,
 
-  // Fetch tasks with current filters. Skips if cache is fresh (unless force=true).
   fetchTasks: async (force = false) => {
     const { tasksLoading, tasksFetchedAt, filters } = get();
     if (tasksLoading) return;
@@ -75,6 +69,7 @@ export const useBankStore = create<BankStore>((set, get) => ({
       const tasks = await bankApi.tasks({
         oge_task_number: filters.oge_task_number ?? undefined,
         difficulty: filters.difficulty ?? undefined,
+        q: filters.q || undefined,
       });
       set({ tasks, tasksFetchedAt: Date.now(), tasksLoading: false });
     } catch (e: unknown) {
@@ -85,7 +80,6 @@ export const useBankStore = create<BankStore>((set, get) => ({
     }
   },
 
-  // Fetch topics. Skips if cache is fresh.
   fetchTopics: async (force = false) => {
     const { topicsLoading, topicsFetchedAt } = get();
     if (topicsLoading) return;
@@ -103,7 +97,6 @@ export const useBankStore = create<BankStore>((set, get) => ({
     }
   },
 
-  // Fetch templates. Skips if cache is fresh.
   fetchTemplates: async (force = false) => {
     const { templatesLoading, templatesFetchedAt } = get();
     if (templatesLoading) return;
@@ -121,16 +114,20 @@ export const useBankStore = create<BankStore>((set, get) => ({
     }
   },
 
-  // Update filters and re-fetch tasks with new filters.
   setFilters: (f) => {
     const { filters } = get();
     const newFilters = { ...filters, ...f };
     set({ filters: newFilters });
-    // Re-fetch tasks with new filters (bypass cache since filters changed).
     get().fetchTasks(true);
   },
 
-  // Cache staleness checks
+  deleteTask: async (id) => {
+    await bankApi.deleteTask(id);
+    set((state) => ({
+      tasks: state.tasks.filter((t) => t.id !== id),
+    }));
+  },
+
   isTasksStale: () => {
     const { tasksFetchedAt } = get();
     return !tasksFetchedAt || Date.now() - tasksFetchedAt >= CACHE_TTL_MS;
@@ -146,7 +143,6 @@ export const useBankStore = create<BankStore>((set, get) => ({
     return !templatesFetchedAt || Date.now() - templatesFetchedAt >= CACHE_TTL_MS;
   },
 
-  // Manual cache invalidation
   invalidateTasks: () => set({ tasksFetchedAt: null }),
   invalidateTopics: () => set({ topicsFetchedAt: null }),
   invalidateTemplates: () => set({ templatesFetchedAt: null }),

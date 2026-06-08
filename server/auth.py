@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 
 from fastapi import Header, HTTPException
 
-from server.models import AuthToken, SessionLocal, Student
+from server.models import AuthToken, SessionLocal, Student, Teacher
 
 # pbkdf2 cost — high enough to make a 4-digit PIN brute force unpleasant, cheap enough for login.
 _PBKDF2_ALGO = "sha256"
@@ -59,13 +59,15 @@ class Identity:
 
     For students, subject_id is the persistent Student.id so every request maps to one roster
     identity; name/class_name are snapshotted at resolve time for cheap reads (e.g. /auth/me).
-    For the single teacher account subject_id is None.
+    For teachers, teacher_id is the Teacher.id and subject_id is None.
     """
 
     subject_type: str            # "teacher" | "student"
-    subject_id: int | None       # Student.id for students; None for the teacher
+    subject_id: int | None       # Student.id for students; None for teachers
+    teacher_id: int | None = None  # Teacher.id for teacher tokens; None for students
     name: str = ""
     class_name: str = ""
+    is_admin: bool = False
 
     @property
     def is_teacher(self) -> bool:
@@ -76,13 +78,14 @@ class Identity:
         return self.subject_type == "student"
 
 
-def issue_token(db, subject_type: str, subject_id: int | None, ttl: timedelta = _TOKEN_TTL) -> str:
+def issue_token(db, subject_type: str, subject_id: int | None, teacher_id: int | None = None, ttl: timedelta = _TOKEN_TTL) -> str:
     """Mints a new opaque bearer token row for the given identity and returns the raw token."""
     now = datetime.utcnow()
     row = AuthToken(
         token=secrets.token_urlsafe(32),
         subject_type=subject_type,
         subject_id=subject_id,
+        teacher_id=teacher_id,
         created_at=now,
         expires_at=now + ttl,
         last_used_at=now,
@@ -113,6 +116,7 @@ def resolve_token(db, token: str) -> Identity | None:
         return None
 
     name, class_name = "", ""
+    is_admin = False
     if row.subject_type == "student":
         student = db.query(Student).filter(Student.id == row.subject_id).first()
         if not student:
@@ -121,10 +125,18 @@ def resolve_token(db, token: str) -> Identity | None:
             db.commit()
             return None
         name, class_name = student.name, student.class_name
+    elif row.subject_type == "teacher" and row.teacher_id:
+        teacher = db.query(Teacher).filter(Teacher.id == row.teacher_id).first()
+        if not teacher:
+            db.delete(row)
+            db.commit()
+            return None
+        name = teacher.name
+        is_admin = teacher.is_admin
 
     row.last_used_at = datetime.utcnow()
     db.commit()
-    return Identity(row.subject_type, row.subject_id, name, class_name)
+    return Identity(row.subject_type, row.subject_id, row.teacher_id, name, class_name, is_admin)
 
 
 # ---------------------------------------------------------------------------
@@ -183,3 +195,27 @@ def require_student(authorization: str | None = Header(default=None)) -> Identit
     if not identity.is_student or not identity.subject_id:
         raise HTTPException(status_code=403, detail="Доступ только для ученика")
     return identity
+
+
+def require_admin(authorization: str | None = Header(default=None)) -> Identity:
+    """Gate for admin-only routes (director/zavuch)."""
+    identity = current_identity(authorization)
+    if not identity.is_teacher or not identity.is_admin:
+        raise HTTPException(status_code=403, detail="Доступ только для администратора")
+    return identity
+
+
+def login_teacher(db, name: str, password: str) -> tuple[str, Identity] | None:
+    """Authenticates a teacher by name+password. Returns (token, identity) or None."""
+    teacher = db.query(Teacher).filter(Teacher.name.ilike(name.strip())).first()
+    if not teacher:
+        return None
+    if not verify_secret(password, teacher.password_hash, teacher.password_salt):
+        return None
+
+    token = issue_token(db, "teacher", None, teacher_id=teacher.id)
+    teacher.last_login_at = datetime.utcnow()
+    db.commit()
+
+    identity = Identity("teacher", None, teacher.id, teacher.name, "", teacher.is_admin)
+    return token, identity

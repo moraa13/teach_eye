@@ -18,7 +18,7 @@ const PADX = 30, ROWH = 78, NR = 18;
  * path-count at each node (click = +1, or type), exactly like the manual ОГЭ method. The number
  * placed on the target node is the answer (graded server-side).
  */
-export default function GraphPaths({ widget, lessonRunId, sceneId, onCorrect }: WidgetProps) {
+export default function GraphPaths({ widget, lessonRunId, sceneId, onCorrect, onWrong }: WidgetProps) {
   const cfg = widget.config as unknown as Cfg;
   const nodes = cfg.nodes ?? [];
   const edges = cfg.edges ?? [];
@@ -62,6 +62,7 @@ export default function GraphPaths({ widget, lessonRunId, sceneId, onCorrect }: 
   async function check() {
     const ok = await submit(counts[cfg.target] || "");
     if (ok) setTimeout(() => onCorrect?.(), 800);
+    else onWrong?.();
   }
 
   function line(u: string, v: string) {

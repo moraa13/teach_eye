@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { bankApi } from "../api";
+import { useStarStore } from "../stores/star";
 import { t } from "../i18n/labels";
 
 export type GradeState = "idle" | "loading" | "correct" | "wrong";
@@ -8,9 +9,9 @@ export type GradeState = "idle" | "loading" | "correct" | "wrong";
  * Shared grading hook for widgets. Submits the student's assembled answer to the server
  * (never grades locally) and tracks a small state machine for visual feedback.
  *
- * On every transition into "correct" or "wrong", `phrase` is populated from the DB-backed
- * UI labels bundle using key `task.{correct|incorrect}.{ogeTaskNumber}`. The seed includes
- * an internal attempt counter so each retry yields a different variant.
+ * When the server returns star_available=true (probability decreases per retry), the global
+ * star store is notified — a single FlyingStar overlay in the app root renders the animation.
+ * score_earned and attempt_number are also returned for the correct-answer chip.
  */
 export function useGrade(
   taskId: number,
@@ -18,7 +19,10 @@ export function useGrade(
 ) {
   const [state, setState] = useState<GradeState>("idle");
   const [phrase, setPhrase] = useState<string>("");
+  const [scoreEarned, setScoreEarned] = useState<number | null>(null);
+  const [attemptNumber, setAttemptNumber] = useState<number | null>(null);
   const attemptRef = useRef(0);
+  const showStar = useStarStore((s) => s.show);
 
   async function submit(answer: string): Promise<boolean> {
     if (state === "loading" || state === "correct") return state === "correct";
@@ -34,6 +38,9 @@ export function useGrade(
       } else {
         setPhrase("");
       }
+      if (res.score_earned != null) setScoreEarned(res.score_earned);
+      if (res.attempt_number != null) setAttemptNumber(res.attempt_number);
+      if (res.star_available) showStar(taskId);
       setState(res.correct ? "correct" : "wrong");
       return res.correct;
     } catch {
@@ -47,6 +54,13 @@ export function useGrade(
     state,
     phrase,
     submit,
-    reset: () => { setState("idle"); setPhrase(""); },
+    scoreEarned,
+    attemptNumber,
+    reset: () => {
+      setState("idle");
+      setPhrase("");
+      setScoreEarned(null);
+      setAttemptNumber(null);
+    },
   };
 }

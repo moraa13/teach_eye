@@ -1,20 +1,21 @@
 import { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { bankApi } from "../../api";
+import { useStarStore } from "../../stores/star";
 import { t } from "../../i18n/labels";
 import type { Widget } from "../../types";
 
 type Props = {
   widget: Widget;
   onCorrect: () => void;
-  // Live-lesson context so the graded attempt is attributed to this run/scene in the student's stats.
+  onWrong?: () => void;
   lessonRunId?: number;
   sceneId?: number;
 };
 
 type State = "idle" | "loading" | "correct" | "wrong";
 
-export default function ShortAnswerCard({ widget, onCorrect, lessonRunId, sceneId }: Props) {
+export default function ShortAnswerCard({ widget, onCorrect, onWrong, lessonRunId, sceneId }: Props) {
   const cfg = widget.config as {
     task_id: number;
     prompt: string;
@@ -26,6 +27,9 @@ export default function ShortAnswerCard({ widget, onCorrect, lessonRunId, sceneI
   const [state, setState] = useState<State>("idle");
   const [attempts, setAttempts] = useState(0);
   const [phrase, setPhrase] = useState("");
+  const [scoreEarned, setScoreEarned] = useState<number | null>(null);
+  const [attemptNumber, setAttemptNumber] = useState<number | null>(null);
+  const showStar = useStarStore((s) => s.show);
 
   async function submit() {
     if (!answer.trim() || state === "loading" || state === "correct") return;
@@ -44,11 +48,16 @@ export default function ShortAnswerCard({ widget, onCorrect, lessonRunId, sceneI
       } else {
         setPhrase("");
       }
+      if (res.score_earned != null) setScoreEarned(res.score_earned);
+      if (res.attempt_number != null) setAttemptNumber(res.attempt_number);
+      if (res.star_available) showStar(cfg.task_id);
+
       if (res.correct) {
         setState("correct");
-        setTimeout(onCorrect, 1200);
+        setTimeout(onCorrect, 1800);
       } else {
         setState("wrong");
+        onWrong?.();
         setTimeout(() => setState("idle"), 2000);
       }
     } catch {
@@ -61,9 +70,13 @@ export default function ShortAnswerCard({ widget, onCorrect, lessonRunId, sceneI
     state === "wrong"   ? "border-rose-400" :
     "border-surface-200 focus-within:border-brand-400";
 
+  const penaltyLabel =
+    attemptNumber && attemptNumber > 1
+      ? ` (попытка ${attemptNumber}, −${Math.round((1 - 1 / Math.pow(2, attemptNumber - 1)) * 100)}%)`
+      : "";
+
   return (
     <div className="space-y-4">
-      {/* OGE badge */}
       {cfg.oge_task_number && (
         <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-50 rounded-full px-3 py-1">
           <span>ОГЭ</span>
@@ -72,17 +85,14 @@ export default function ShortAnswerCard({ widget, onCorrect, lessonRunId, sceneI
         </div>
       )}
 
-      {/* Prompt */}
       <p className="text-base text-surface-900 leading-relaxed whitespace-pre-line">
         {cfg.prompt}
       </p>
 
-      {/* Format hint */}
       {cfg.answer_format && (
         <p className="text-xs text-surface-700">Формат ответа: {cfg.answer_format}</p>
       )}
 
-      {/* Input */}
       <div className={`flex rounded-xl border-2 transition-colors overflow-hidden ${borderColor}`}>
         <input
           type="text"
@@ -104,7 +114,6 @@ export default function ShortAnswerCard({ widget, onCorrect, lessonRunId, sceneI
         </button>
       </div>
 
-      {/* Feedback */}
       <AnimatePresence mode="wait">
         {state === "correct" && (
           <motion.div
@@ -112,10 +121,17 @@ export default function ShortAnswerCard({ widget, onCorrect, lessonRunId, sceneI
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
-            className="flex items-center gap-2 text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5"
+            className="flex items-center justify-between gap-2 text-sm font-medium text-emerald-700 bg-emerald-50 rounded-xl px-4 py-2.5"
           >
-            <span className="text-lg">✓</span>
-            {phrase || "Верно"}
+            <span className="flex items-center gap-2">
+              <span className="text-lg">✓</span>
+              {phrase || "Верно"}
+            </span>
+            {scoreEarned != null && (
+              <span className="text-xs font-bold text-emerald-800 bg-emerald-100 rounded-full px-2.5 py-0.5 shrink-0">
+                +{scoreEarned.toFixed(2)} б{penaltyLabel}
+              </span>
+            )}
           </motion.div>
         )}
         {state === "wrong" && (

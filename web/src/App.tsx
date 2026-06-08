@@ -1,23 +1,30 @@
 import { Routes, Route, Navigate, Outlet } from "react-router-dom";
 import Landing from "./pages/Landing";
 import TeacherLogin from "./pages/TeacherLogin";
+import TeacherRegister from "./pages/TeacherRegister";
 import StudentLogin from "./pages/StudentLogin";
 import TeacherLibrary from "./pages/TeacherLibrary";
 import TeacherBoard from "./pages/TeacherBoard";
 import TeacherLive from "./pages/TeacherLive";
 import TeacherRoster from "./pages/teacher/Roster";
 import TeacherStats from "./pages/teacher/Stats";
+import TeacherSchedule from "./pages/teacher/Schedule";
 import TaskEditor from "./pages/teacher/TaskEditor";
 import StudentSession from "./pages/StudentSession";
 import StudentCabinet from "./pages/student/Cabinet";
 import Placeholder from "./pages/teacher/Placeholder";
 import RequireRole from "./components/RequireRole";
+import FlyingStar from "./components/FlyingStar";
 
 export default function App() {
   return (
+    <>
+      {/* Global flying-star overlay — shown when any widget awards a bonus star */}
+      <FlyingStar />
     <Routes>
       <Route path="/" element={<Landing />} />
       <Route path="/teacher/login" element={<TeacherLogin />} />
+      <Route path="/teacher/register" element={<TeacherRegister />} />
       <Route path="/student/login" element={<StudentLogin />} />
 
       {/* Teacher — guarded */}
@@ -31,9 +38,7 @@ export default function App() {
         } />
         <Route path="/teacher/stats" element={<TeacherStats />} />
         <Route path="/teacher/task-editor" element={<TaskEditor />} />
-        <Route path="/teacher/schedule" element={
-          <Placeholder icon="📅" title="Расписание" description="Календарь уроков и тестов" />
-        } />
+        <Route path="/teacher/schedule" element={<TeacherSchedule />} />
         <Route path="/teacher/settings" element={
           <Placeholder icon="⚙️" title="Настройки" description="Конфигурация сервера, классы, интеграции" />
         } />
@@ -49,5 +54,6 @@ export default function App() {
 
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
+    </>
   );
 }

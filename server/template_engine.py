@@ -1076,6 +1076,36 @@ _ANSWER_COMPUTERS = {
 # Public API
 # ---------------------------------------------------------------------------
 
+def validate_slots(template_json: dict, slot_values: dict) -> list[str]:
+    """Validates slot values against slot definitions. Returns list of error messages."""
+    errors = []
+    slots = template_json.get("slots", [])
+    for slot in slots:
+        slot_id = slot.get("id", "")
+        slot_type = slot.get("type", "")
+        value = slot_values.get(slot_id)
+
+        if value is None or value == "":
+            continue
+
+        if slot_type == "enum":
+            options = slot.get("options", [])
+            if value not in options:
+                errors.append(f"Slot '{slot_id}': value must be one of {options}")
+
+        elif slot_type == "int":
+            range_val = slot.get("range")
+            if range_val and len(range_val) == 2:
+                try:
+                    int_val = int(value)
+                    if int_val < range_val[0] or int_val > range_val[1]:
+                        errors.append(f"Slot '{slot_id}': value must be between {range_val[0]} and {range_val[1]}")
+                except (ValueError, TypeError):
+                    errors.append(f"Slot '{slot_id}': value must be an integer")
+
+    return errors
+
+
 def resolve_slots(template_json: dict, slot_values: dict) -> dict:
     """Returns fully-resolved slot dict (user values + computed derived values)."""
     family = template_json.get("task_family", "")

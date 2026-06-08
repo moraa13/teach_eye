@@ -1,4 +1,5 @@
 import type { StudentStats } from "../types";
+import ScoreBar from "./ScoreBar";
 
 /** Color band for an accuracy value — shared by the OGE heatmap and topic bars. */
 function accClasses(accuracy: number, attempts: number): string {
@@ -41,13 +42,19 @@ export default function StudentStatsView({ stats }: { stats: StudentStats }) {
   return (
     <div className="space-y-6">
       {/* Totals */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <StatCard label="Решено" value={String(t.attempts)} hint={`${t.unique_tasks} уникальных`} />
         <StatCard label="Верно" value={pct(t.accuracy)} hint={`${t.correct} из ${t.attempts}`} />
+        <StatCard label="Баллы" value={(t.total_score ?? 0).toFixed(2)} hint="сумма за попытки" />
         <StatCard label="Звёзды" value={(t.stars_tenths / 10).toFixed(1)} />
         <StatCard label="Уроков" value={String(t.lessons)} />
         <StatCard label="Тем освоено" value={String(t.mastered_topics)} />
       </div>
+
+      {/* Score progress bar */}
+      {t.unique_tasks > 0 && (
+        <ScoreBar score={t.total_score ?? 0} maxScore={t.unique_tasks} />
+      )}
 
       {/* By OGE task number — "что понял" по типам заданий */}
       {stats.by_oge.length > 0 && (
@@ -58,10 +65,13 @@ export default function StudentStatsView({ stats }: { stats: StudentStats }) {
               <div
                 key={o.oge_task_number}
                 className={`rounded-xl px-3 py-2 text-center ${accClasses(o.accuracy, o.attempts)}`}
-                title={`Верно ${o.correct} из ${o.attempts}`}
+                title={`Верно ${o.correct} из ${o.attempts} · ${(o.score_earned ?? 0).toFixed(2)} б.`}
               >
                 <p className="text-xs font-semibold">№{o.oge_task_number}</p>
                 <p className="text-[11px]">{pct(o.accuracy)}</p>
+                {(o.score_earned ?? 0) > 0 && (
+                  <p className="text-[10px] opacity-75">{(o.score_earned ?? 0).toFixed(2)}б</p>
+                )}
               </div>
             ))}
           </div>

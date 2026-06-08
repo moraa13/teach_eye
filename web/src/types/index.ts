@@ -43,6 +43,19 @@ export type Widget = {
   config: Record<string, unknown>;
 };
 
+export type SceneColor = "blue" | "green" | "purple" | "orange" | "pink" | "teal" | "red" | "slate";
+
+export type TextBlock = {
+  id: string;
+  text: string;
+  variant: "heading" | "paragraph";
+  order_index: number;
+  widget_ids: number[];
+  reveal?: boolean;
+  reveal_delay_ms?: number;
+  images?: string[];
+};
+
 export type Scene = {
   id: number;
   title: string;
@@ -51,6 +64,8 @@ export type Scene = {
   layout?: Record<string, unknown>;
   notes_text: string;
   widgets: Widget[];
+  color?: SceneColor;
+  text_blocks?: TextBlock[];
 };
 
 export type Lesson = {
@@ -72,16 +87,41 @@ export type Participant = {
   student_name: string;
   class_name: string;
   current_scene_index: number;
+  highest_unlocked_scene_index: number;
   stars_tenths: number;
+  homework_bonus_tenths?: number;
   progress: Record<string, Record<string, unknown>>;
+  is_guest: boolean;
+  claimed_by_student_id: number | null;
 };
 
 export type LessonRun = {
   id: number;
+  lesson_id: number;
+  lesson_title: string;
   class_name: string;
   access_code: string;
   current_scene_index: number;
+  highest_unlocked_scene_index: number;
+  scene_count: number;
   status: string;
+  live_comment?: string | null;
+  teacher_state?: {
+    spotlight_session_id?: number | null;
+  };
+  /** Live quiz state, present only while a quiz is active or just ended. */
+  quiz?: {
+    mode?: string;
+    status?: string;                    // "active" | "ended"
+    questions?: number[];               // task_id list
+    current_index?: number;
+    order?: number[];                   // session_id rotation
+    current_turn?: number;
+    current_session_id?: number | null;
+    scores?: Record<string, number>;    // session_id → points
+  } | null;
+  started_at?: string | null;
+  ended_at?: string | null;
   participants: Participant[];
 };
 
@@ -100,8 +140,10 @@ export type Role = "teacher" | "student";
 export type AuthProfile = {
   role: Role;
   student_id: number | null;
+  teacher_id: number | null;
   name: string;
   class_name: string;
+  is_admin?: boolean;
 };
 
 export type AuthState = {
@@ -121,17 +163,19 @@ export type StudentStats = {
     stars_tenths: number;
     lessons: number;
     mastered_topics: number;
+    total_score: number;
   };
-  by_oge: { oge_task_number: number; attempts: number; correct: number; accuracy: number }[];
+  by_oge: { oge_task_number: number; attempts: number; correct: number; accuracy: number; score_earned: number }[];
   by_topic: {
     topic_slug: string;
     title: string;
     attempts: number;
     correct: number;
     accuracy: number;
+    score_earned: number;
     mastered: boolean;
   }[];
-  timeline: { date: string; attempts: number; correct: number }[];
+  timeline: { date: string; attempts: number; correct: number; score: number }[];
 };
 
 export type TeacherStudentRow = {
@@ -143,8 +187,57 @@ export type TeacherStudentRow = {
   accuracy: number;
   stars_tenths: number;
   lessons: number;
+  total_score: number;
   last_seen: string | null;
   at_risk: boolean;
+};
+
+// ── Score configs ─────────────────────────────────────────────────────────────
+
+export type ScoreInterval = { min_score: number; grade: string };
+
+export type ScoreConfig = {
+  id: number;
+  teacher_id: number | null;
+  lesson_run_id: number | null;
+  name: string | null;
+  base_points_per_task: number;
+  intervals: ScoreInterval[];
+  created_at: string;
+};
+
+// ── Lesson-run stats (per-session breakdown) ──────────────────────────────────
+
+export type SessionTaskStats = {
+  task_id: number;
+  oge_task_number: number | null;
+  attempt_number: number;
+  is_correct: boolean;
+  score_earned: number;
+  star_claimed: boolean;
+};
+
+export type SessionStudentRow = {
+  id: number;
+  name: string;
+  class_name: string;
+  tasks: SessionTaskStats[];
+  total_score: number;
+  correct_count: number;
+  grade?: string | null;
+};
+
+export type LessonRunStats = {
+  lesson_run_id: number;
+  students: SessionStudentRow[];
+  by_task: {
+    task_id: number;
+    oge_task_number: number | null;
+    total_students: number;
+    correct_count: number;
+    avg_score: number;
+  }[];
+  config: ScoreConfig | null;
 };
 
 export type TeacherOverview = {

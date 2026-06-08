@@ -19,7 +19,7 @@ const NAV: NavItem[] = [
   { to: "/teacher/settings", icon: "⚙️",  label: "Настройки" },
 ];
 
-type Props = { children: React.ReactNode; title?: string; actions?: React.ReactNode };
+type Props = { children: React.ReactNode; title?: React.ReactNode; actions?: React.ReactNode };
 
 export default function TeacherLayout({ children, title, actions }: Props) {
   const nav = useNavigate();

@@ -1,8 +1,0 @@
-# Used by oxfmt (--ignore-path picks .prettierignore). Keep agent-skills and build junk out of fmt.
-.agents/
-release/
-dist/
-node_modules/
-src-tauri/target/
-src-tauri/gen/
-*.md

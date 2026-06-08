@@ -14,7 +14,7 @@ type Cfg = {
  * Task 6 — program trace. Shows a Python program over (s, t) and the pairs; the student marks the
  * pairs that print "ДА". The count of marked pairs is the answer (graded server-side).
  */
-export default function TraceCount({ widget, lessonRunId, sceneId, onCorrect }: WidgetProps) {
+export default function TraceCount({ widget, lessonRunId, sceneId, onCorrect, onWrong }: WidgetProps) {
   const cfg = widget.config as unknown as Cfg;
   const pairs = cfg.pairs ?? [];
   const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -36,6 +36,7 @@ export default function TraceCount({ widget, lessonRunId, sceneId, onCorrect }: 
   async function check() {
     const ok = await submit(String(selected.size));
     if (ok) setTimeout(() => onCorrect?.(), 800);
+    else onWrong?.();
   }
 
   return (

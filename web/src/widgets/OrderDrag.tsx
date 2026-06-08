@@ -11,7 +11,7 @@ type Cfg = { task_id: number; items: Item[]; oge_task_number?: number | null };
  * Task 7 — restore order. The student drags (or taps) labelled fragments into the correct sequence;
  * the assembled letter order is the answer (graded server-side).
  */
-export default function OrderDrag({ widget, lessonRunId, sceneId, onCorrect }: WidgetProps) {
+export default function OrderDrag({ widget, lessonRunId, sceneId, onCorrect, onWrong }: WidgetProps) {
   const cfg = widget.config as unknown as Cfg;
   const items = cfg.items ?? [];
   const byLabel = new Map(items.map((it) => [it.label, it.text]));
@@ -37,6 +37,7 @@ export default function OrderDrag({ widget, lessonRunId, sceneId, onCorrect }: W
   async function check() {
     const ok = await submit(order.join(""));
     if (ok) setTimeout(() => onCorrect?.(), 800);
+    else onWrong?.();
   }
 
   const zoneState: CellState =

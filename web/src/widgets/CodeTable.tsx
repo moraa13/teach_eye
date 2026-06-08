@@ -19,7 +19,7 @@ type Cfg = {
  *  - encode: drag bits → assemble the bit string (word shown as prompt).
  * The zone is yellow while filling and turns green when the server verifies the answer.
  */
-export default function CodeTable({ widget, lessonRunId, sceneId, onCorrect }: WidgetProps) {
+export default function CodeTable({ widget, lessonRunId, sceneId, onCorrect, onWrong }: WidgetProps) {
   const cfg = widget.config as unknown as Cfg;
   const codes = cfg.codes ?? {};
   const direction = cfg.direction ?? "decode";
@@ -46,6 +46,7 @@ export default function CodeTable({ widget, lessonRunId, sceneId, onCorrect }: W
   async function check() {
     const ok = await submit(placed.join(""));
     if (ok) setTimeout(() => onCorrect?.(), 800);
+    else onWrong?.();
   }
 
   const zoneState: CellState =

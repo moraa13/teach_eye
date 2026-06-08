@@ -10,7 +10,7 @@ export default function StudentJoin() {
   const { setStudent } = useSessionStore();
 
   const [code, setCode] = useState("");
-  const [name, setName] = useState("");
+  const [name, setName] = useState("Гость");
   const [className, setClassName] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);

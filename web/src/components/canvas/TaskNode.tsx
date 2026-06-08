@@ -10,12 +10,16 @@ const DIFF_COLOR: Record<string, string> = {
 
 export default function TaskNode({ data, selected }: NodeProps<TaskNodeData>) {
   const { task } = data;
+
+  const borderColor = selected
+    ? "border-brand-500 shadow-card-hover"
+    : "border-surface-200";
+
   return (
     <div
       className={`
         w-[200px] rounded-xl border-2 bg-white shadow-card px-3 py-2.5
-        transition-all cursor-default
-        ${selected ? "border-brand-500 shadow-card-hover" : "border-surface-200"}
+        transition-all cursor-default ${borderColor}
       `}
     >
       <Handle type="target" position={Position.Left} className="!bg-brand-300" />

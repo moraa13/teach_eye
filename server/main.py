@@ -11,6 +11,7 @@ import base64
 import csv
 import io
 import json
+import math
 import random
 import string
 from contextlib import asynccontextmanager
@@ -19,12 +20,13 @@ from pathlib import Path
 
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as DBSession
+from sqlalchemy import or_
 
 from server.ai_engine import (
     OGE_AGENT_SPEC_VERSION,
@@ -38,6 +40,7 @@ from server.lesson_mode import (
     dump_json,
     ensure_demo_lesson,
     load_json,
+    materialize_scenes_from_board,
     serialize_code_run,
     serialize_lesson,
     serialize_participant,
@@ -53,6 +56,7 @@ from server.models import (
     LessonParticipantState,
     LessonRun,
     LessonScene,
+    LessonScoreConfig,
     LessonStarEvent,
     LessonWidget,
     SessionLocal,
@@ -65,6 +69,7 @@ from server.models import (
     TaskTopic,
     TaskTopicLink,
     UiLabel,
+    UploadedImage,
     engine,
 )
 from server import task_bank
@@ -266,6 +271,18 @@ class LessonRunAdvanceRequest(BaseModel):
     scene_index: int | None = None
 
 
+class LessonRunCommentRequest(BaseModel):
+    text: str | None = None
+
+
+class ClaimGuestProgressRequest(BaseModel):
+    target_student_id: int
+
+
+class InjectWidgetRequest(BaseModel):
+    task_id: int
+
+
 class LessonParticipantNavigateRequest(BaseModel):
     scene_index: int
 
@@ -339,6 +356,12 @@ class TemplateGenerateRequest(BaseModel):
 # ── Auth & roster (Session 20) ─────────────────────────────────────────────
 
 class TeacherLoginRequest(BaseModel):
+    name: str
+    password: str
+
+
+class TeacherRegisterRequest(BaseModel):
+    name: str
     password: str
 
 
@@ -706,20 +729,71 @@ def _identity_profile(identity: Identity) -> dict:
     return {
         "role": identity.subject_type,
         "student_id": identity.subject_id,
+        "teacher_id": identity.teacher_id,
         "name": identity.name,
         "class_name": identity.class_name,
+        "is_admin": identity.is_admin,
     }
 
 
 @app.post("/auth/teacher/login", status_code=201)
 def teacher_login(payload: TeacherLoginRequest, db: DBSession = Depends(get_db)):
-    """Validates the shared teacher password and returns a teacher bearer token."""
-    if not check_admin_password(payload.password):
-        raise HTTPException(status_code=401, detail="Неверный пароль")
-    token = issue_token(db, "teacher", None)
+    """Validates teacher name+password and returns a teacher bearer token."""
+    from server.auth import login_teacher
+    result = login_teacher(db, payload.name, payload.password)
+    if not result:
+        raise HTTPException(status_code=401, detail="Неверное имя или пароль")
+    token, identity = result
     return {
         "token": token,
-        "profile": {"role": "teacher", "student_id": None, "name": "Учитель", "class_name": ""},
+        "profile": {
+            "role": "teacher",
+            "student_id": None,
+            "teacher_id": identity.teacher_id,
+            "name": identity.name,
+            "class_name": "",
+            "is_admin": identity.is_admin,
+        },
+    }
+
+
+@app.post("/auth/teacher/register", status_code=201)
+def teacher_register(payload: TeacherRegisterRequest, db: DBSession = Depends(get_db)):
+    """Creates a new teacher account and returns a bearer token."""
+    from server.auth import hash_secret, issue_token
+
+    # Check if name already exists (case-insensitive)
+    existing = db.query(Teacher).filter(Teacher.name.ilike(payload.name.strip())).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="Учитель с таким именем уже существует")
+
+    # Hash password
+    password_hash, password_salt = hash_secret(payload.password)
+
+    # Create teacher
+    teacher = Teacher(
+        name=payload.name.strip(),
+        password_hash=password_hash,
+        password_salt=password_salt,
+        is_admin=False,
+        created_at=datetime.utcnow(),
+    )
+    db.add(teacher)
+    db.flush()
+
+    # Issue token
+    token = issue_token(db, "teacher", None, teacher_id=teacher.id)
+
+    return {
+        "token": token,
+        "profile": {
+            "role": "teacher",
+            "student_id": None,
+            "teacher_id": teacher.id,
+            "name": teacher.name,
+            "class_name": "",
+            "is_admin": False,
+        },
     }
 
 
@@ -938,9 +1012,23 @@ def teacher_import_students(
 # ---------------------------------------------------------------------------
 
 @app.get("/lessons")
-def list_lessons(db: DBSession = Depends(get_db)):
+def list_lessons(
+    q: str | None = None,
+    grade_band: str | None = None,
+    author: str | None = None,
+    db: DBSession = Depends(get_db),
+):
     """Returns the shared lesson library with lightweight metadata for teacher pickers."""
-    lessons = db.query(Lesson).order_by(Lesson.updated_at.desc(), Lesson.id.desc()).all()
+    query = db.query(Lesson)
+    if q:
+        query = query.filter(
+            or_(Lesson.title.ilike(f"%{q}%"), Lesson.topic.ilike(f"%{q}%"))
+        )
+    if grade_band:
+        query = query.filter(Lesson.grade_band == grade_band)
+    if author:
+        query = query.filter(Lesson.author_name.ilike(f"%{author}%"))
+    lessons = query.order_by(Lesson.updated_at.desc(), Lesson.id.desc()).all()
     return [
         {
             "id": lesson.id,
@@ -988,11 +1076,52 @@ def create_ip_demo_lesson(db: DBSession = Depends(get_db)):
     return serialize_lesson(lesson)
 
 
+@app.get("/lessons/authors")
+def list_lesson_authors(db: DBSession = Depends(get_db)):
+    """Returns distinct author names from all lessons."""
+    rows = (
+        db.query(Lesson.author_name)
+        .filter(Lesson.author_name.isnot(None))
+        .distinct()
+        .all()
+    )
+    return [r[0] for r in rows if r[0]]
+
+
 @app.get("/lessons/{lesson_id}")
 def get_lesson(lesson_id: int, db: DBSession = Depends(get_db)):
     """Returns one lesson with all scenes and widgets for runtime hydration."""
     lesson = _get_lesson_or_404(lesson_id, db)
     return serialize_lesson(lesson)
+
+
+@app.delete("/lessons/{lesson_id}", status_code=204)
+def delete_lesson(lesson_id: int, db: DBSession = Depends(get_db)):
+    """Deletes a lesson and all its scenes/widgets via SQLAlchemy cascade."""
+    lesson = db.get(Lesson, lesson_id)
+    if not lesson:
+        raise HTTPException(status_code=404, detail="Lesson not found")
+    db.delete(lesson)
+    db.commit()
+
+
+class AssignAuthorRequest(BaseModel):
+    author_name: str
+
+
+@app.patch("/lessons/{lesson_id}/author")
+def assign_lesson_author(
+    lesson_id: int,
+    body: AssignAuthorRequest,
+    db: DBSession = Depends(get_db),
+):
+    """Updates the author_name field on a lesson."""
+    lesson = db.get(Lesson, lesson_id)
+    if not lesson:
+        raise HTTPException(status_code=404, detail="Lesson not found")
+    lesson.author_name = body.author_name
+    db.commit()
+    return {"ok": True}
 
 
 @app.post("/lesson-runs", status_code=201)
@@ -1002,6 +1131,11 @@ def create_lesson_run(payload: LessonRunCreateRequest, db: DBSession = Depends(g
     if _lesson_scene_count(lesson) == 0:
         raise HTTPException(status_code=409, detail="Lesson has no scenes yet")
 
+    base_snapshot = serialize_lesson(lesson)
+    materialized_scenes = materialize_scenes_from_board(lesson, db)
+    if materialized_scenes:
+        base_snapshot["scenes"] = materialized_scenes
+
     run = LessonRun(
         lesson_id=lesson.id,
         class_name=payload.class_name.strip().upper(),
@@ -1010,19 +1144,81 @@ def create_lesson_run(payload: LessonRunCreateRequest, db: DBSession = Depends(g
         current_scene_index=0,
         highest_unlocked_scene_index=0,
         teacher_state_json=dump_json({"mode": "lesson_runtime"}),
-        lesson_snapshot_json=dump_json(serialize_lesson(lesson)),
+        lesson_snapshot_json=dump_json(base_snapshot),
     )
     db.add(run)
+    db.flush()
+
+    default_intervals = [
+        {"min_score": 9, "grade": "5"},
+        {"min_score": 7, "grade": "4"},
+        {"min_score": 5, "grade": "3"},
+        {"min_score": 0, "grade": "2"},
+    ]
+    score_config = LessonScoreConfig(
+        lesson_run_id=run.id,
+        name=f"Конфиг урока #{run.id}",
+        base_points_per_task=1.0,
+        intervals_json=dump_json(default_intervals),
+    )
+    db.add(score_config)
+
     db.commit()
     db.refresh(run)
-    return {"run": serialize_run(run), "lesson": serialize_run_lesson(run)}
+    return {"run": serialize_run(run, db=db), "lesson": serialize_run_lesson(run)}
+
+
+@app.post("/lesson-runs/{run_id}/scenes/{scene_index}/widgets")
+def inject_widget_into_scene(
+    run_id: int,
+    scene_index: int,
+    payload: InjectWidgetRequest,
+    db: DBSession = Depends(get_db),
+):
+    """Injects a task from the bank into an active lesson run's scene (live addition)."""
+    from server.task_bank import task_to_widget
+
+    run = _get_lesson_run_or_404(run_id, db)
+    if run.status != "active":
+        raise HTTPException(status_code=409, detail="Lesson run is not active")
+
+    snapshot = load_json(run.lesson_snapshot_json, {})
+    scenes = snapshot.get("scenes", [])
+    if scene_index < 0 or scene_index >= len(scenes):
+        raise HTTPException(status_code=404, detail="Scene index out of range")
+
+    scene = scenes[scene_index]
+    widgets = scene.get("widgets", [])
+
+    for w in widgets:
+        if w.get("config", {}).get("task_id") == payload.task_id:
+            raise HTTPException(status_code=409, detail="Task already in this scene")
+
+    task = db.get(Task, payload.task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    widget = task_to_widget(task)
+    all_widget_ids = [
+        w.get("id", 0)
+        for s in scenes
+        for w in s.get("widgets", [])
+    ]
+    widget["id"] = (max(all_widget_ids) + 1) if all_widget_ids else 1
+    widgets.append(widget)
+    scene["widgets"] = widgets
+
+    run.lesson_snapshot_json = dump_json(snapshot)
+    db.commit()
+    db.refresh(run)
+    return {"snapshot": snapshot, "widget": widget}
 
 
 @app.get("/lesson-runs")
 def list_lesson_runs(db: DBSession = Depends(get_db)):
     """Returns all lesson runs ordered by most recent first."""
     runs = db.query(LessonRun).order_by(LessonRun.id.desc()).all()
-    return [serialize_run(run) for run in runs]
+    return [serialize_run(run, db=db) for run in runs]
 
 
 @app.get("/lesson-runs/by-code/{code}")
@@ -1035,14 +1231,14 @@ def get_lesson_run_by_code(code: str, db: DBSession = Depends(get_db)):
     )
     if not run:
         raise HTTPException(status_code=404, detail="Код урока не найден или урок завершён")
-    return {"run": serialize_run(run), "lesson": serialize_run_lesson(run)}
+    return {"run": serialize_run(run, db=db), "lesson": serialize_run_lesson(run)}
 
 
 @app.get("/lesson-runs/{lesson_run_id}")
 def get_lesson_run(lesson_run_id: int, db: DBSession = Depends(get_db)):
     """Returns the current classroom state plus the static lesson content."""
     run = _get_lesson_run_or_404(lesson_run_id, db)
-    return {"run": serialize_run(run), "lesson": serialize_run_lesson(run)}
+    return {"run": serialize_run(run, db=db), "lesson": serialize_run_lesson(run)}
 
 
 @app.get("/lesson-runs/{lesson_run_id}/participants/{session_id}")
@@ -1157,6 +1353,7 @@ def join_lesson_run(
         .first()
     )
     if not participant:
+        is_guest_path = not (identity and identity.is_student and identity.subject_id) and payload.session_id is None
         participant = LessonParticipantState(
             lesson_run_id=lesson_run_id,
             session_id=session.id,
@@ -1166,12 +1363,13 @@ def join_lesson_run(
             progress_json=dump_json({}),
             last_event_at=datetime.utcnow(),
             last_preview_at=datetime.utcnow(),
+            is_guest=is_guest_path,
         )
         db.add(participant)
 
     db.commit()
     db.refresh(participant)
-    return {"run": serialize_run(run), "participant": serialize_participant(participant), "session_id": session.id}
+    return {"run": serialize_run(run, db=db), "participant": serialize_participant(participant, db=db, current_run_id=run.id), "session_id": session.id}
 
 
 @app.post("/lesson-runs/{lesson_run_id}/advance")
@@ -1197,9 +1395,395 @@ def advance_lesson_run(
     # teacher expands the unlocked frontier and moves the shared classroom focus forward.
     run.current_scene_index = next_scene_index
     run.highest_unlocked_scene_index = max(run.highest_unlocked_scene_index, next_scene_index)
+    run.live_comment = None
     db.commit()
     db.refresh(run)
-    return serialize_run(run)
+    return serialize_run(run, db=db)
+
+
+@app.post("/lesson-runs/{lesson_run_id}/end")
+def end_lesson_run(
+    lesson_run_id: int,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    run = _get_lesson_run_or_404(lesson_run_id, db)
+    run.status = "ended"
+    run.ended_at = datetime.utcnow()
+    db.commit()
+    db.refresh(run)
+    return serialize_run(run, db=db)
+
+
+@app.post("/lesson-runs/{lesson_run_id}/comment")
+def set_lesson_comment(
+    lesson_run_id: int,
+    payload: LessonRunCommentRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    run = _get_lesson_run_or_404(lesson_run_id, db)
+    run.live_comment = payload.text.strip() if payload.text else None
+    db.commit()
+    db.refresh(run)
+    return serialize_run(run, db=db)
+
+
+class QuizStartRequest(BaseModel):
+    task_ids: list[int]
+
+
+class QuizAnswerRequest(BaseModel):
+    answer: str
+
+
+class QuizControlRequest(BaseModel):
+    action: str
+
+
+@app.post("/lesson-runs/{lesson_run_id}/quiz/start")
+def start_quiz(
+    lesson_run_id: int,
+    payload: QuizStartRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Starts a quiz relay on the current run. Questions are distributed round-robin to participants."""
+    run = _get_lesson_run_or_404(lesson_run_id, db)
+    if run.status != "active":
+        raise HTTPException(status_code=409, detail="Lesson run is not active")
+
+    existing_quiz = load_json(run.quiz_json, None)
+    if existing_quiz and existing_quiz.get("status") == "active":
+        raise HTTPException(status_code=409, detail="Quiz already in progress")
+
+    if not payload.task_ids:
+        raise HTTPException(status_code=400, detail="No tasks selected")
+
+    participants = sorted(run.participants, key=lambda p: p.session_id)
+    if not participants:
+        raise HTTPException(status_code=409, detail="No participants to quiz")
+
+    order = [p.session_id for p in participants]
+    quiz_state = {
+        "mode": "relay",
+        "status": "active",
+        "questions": payload.task_ids,
+        "current_index": 0,
+        "order": order,
+        "current_turn": 0,
+        "current_session_id": order[0] if order else None,
+        "scores": {str(sid): 0 for sid in order},
+    }
+    run.quiz_json = dump_json(quiz_state)
+    db.commit()
+    db.refresh(run)
+    return serialize_run(run, db=db)
+
+
+@app.post("/lesson-runs/{lesson_run_id}/quiz/answer")
+def quiz_answer(
+    lesson_run_id: int,
+    payload: QuizAnswerRequest,
+    identity: Identity = Depends(require_student),
+    db: DBSession = Depends(get_db),
+):
+    """Submits an answer for the current quiz turn. Only the current student can answer."""
+    run = _get_lesson_run_or_404(lesson_run_id, db)
+    quiz = load_json(run.quiz_json, None)
+    if not quiz or quiz.get("status") != "active":
+        raise HTTPException(status_code=409, detail="No active quiz")
+
+    student = db.query(Student).filter(Student.id == identity.subject_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    participant = (
+        db.query(LessonParticipantState)
+        .join(SessionModel, LessonParticipantState.session_id == SessionModel.id)
+        .filter(
+            LessonParticipantState.lesson_run_id == lesson_run_id,
+            SessionModel.student_id == student.id,
+        )
+        .first()
+    )
+    if not participant:
+        raise HTTPException(status_code=404, detail="Not a participant")
+
+    current_session_id = quiz.get("current_session_id")
+    if participant.session_id != current_session_id:
+        raise HTTPException(status_code=409, detail="Not your turn")
+
+    questions = quiz.get("questions", [])
+    current_idx = quiz.get("current_index", 0)
+    if current_idx >= len(questions):
+        raise HTTPException(status_code=409, detail="Quiz finished")
+
+    task_id = questions[current_idx]
+    task = db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    from server.task_bank import grade_task_answer
+    is_correct = grade_task_answer(task, payload.answer)
+
+    scores = quiz.get("scores", {})
+    session_key = str(participant.session_id)
+    if is_correct:
+        scores[session_key] = scores.get(session_key, 0) + 1
+        _record_attempt(db, identity, task, payload.answer, True, run.id, None)
+
+    order = quiz.get("order", [])
+    current_turn = quiz.get("current_turn", 0) + 1
+    new_index = current_idx + 1
+
+    if new_index >= len(questions):
+        quiz["status"] = "ended"
+        quiz["scores"] = scores
+    else:
+        next_turn = current_turn % len(order) if order else 0
+        quiz["current_index"] = new_index
+        quiz["current_turn"] = next_turn
+        quiz["current_session_id"] = order[next_turn] if order else None
+        quiz["scores"] = scores
+
+    run.quiz_json = dump_json(quiz)
+    db.commit()
+    db.refresh(run)
+    return {"correct": is_correct, "quiz": quiz}
+
+
+@app.post("/lesson-runs/{lesson_run_id}/quiz/control")
+def quiz_control(
+    lesson_run_id: int,
+    payload: QuizControlRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Teacher controls the quiz: skip current turn or stop the quiz."""
+    run = _get_lesson_run_or_404(lesson_run_id, db)
+    quiz = load_json(run.quiz_json, None)
+    if not quiz:
+        raise HTTPException(status_code=409, detail="No active quiz")
+
+    if payload.action == "skip":
+        order = quiz.get("order", [])
+        current_turn = quiz.get("current_turn", 0) + 1
+        current_idx = quiz.get("current_index", 0) + 1
+        if current_idx >= len(quiz.get("questions", [])):
+            quiz["status"] = "ended"
+        else:
+            next_turn = current_turn % len(order) if order else 0
+            quiz["current_index"] = current_idx
+            quiz["current_turn"] = next_turn
+            quiz["current_session_id"] = order[next_turn] if order else None
+    elif payload.action == "stop":
+        quiz["status"] = "ended"
+    else:
+        raise HTTPException(status_code=400, detail="Unknown action")
+
+    run.quiz_json = dump_json(quiz)
+    db.commit()
+    db.refresh(run)
+    return serialize_run(run, db=db)
+
+
+class SpotlightRequest(BaseModel):
+    session_id: int | None = None
+
+
+@app.post("/lesson-runs/{lesson_run_id}/spotlight")
+def set_spotlight(
+    lesson_run_id: int,
+    payload: SpotlightRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Sets or clears the spotlight on a participant. The spotlighted student's work is shown to the class."""
+    run = _get_lesson_run_or_404(lesson_run_id, db)
+
+    teacher_state = load_json(run.teacher_state_json, {})
+    if payload.session_id is not None:
+        participant = (
+            db.query(LessonParticipantState)
+            .filter(
+                LessonParticipantState.lesson_run_id == lesson_run_id,
+                LessonParticipantState.session_id == payload.session_id,
+            )
+            .first()
+        )
+        if not participant:
+            raise HTTPException(status_code=404, detail="Participant not found")
+        teacher_state["spotlight_session_id"] = payload.session_id
+    else:
+        teacher_state.pop("spotlight_session_id", None)
+
+    run.teacher_state_json = dump_json(teacher_state)
+    db.commit()
+    db.refresh(run)
+    return serialize_run(run, db=db)
+
+
+class InjectTextBlockRequest(BaseModel):
+    text: str
+    variant: str = "paragraph"
+    reveal: bool = False
+    reveal_delay_ms: int | None = None
+
+
+@app.post("/lesson-runs/{lesson_run_id}/scenes/{scene_index}/text-block")
+def inject_text_block(
+    lesson_run_id: int,
+    scene_index: int,
+    payload: InjectTextBlockRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Injects a text block into a live scene snapshot. Students see it on the next poll."""
+    run = _get_lesson_run_or_404(lesson_run_id, db)
+    if run.status != "active":
+        raise HTTPException(status_code=409, detail="Lesson run is not active")
+
+    snapshot = load_json(run.lesson_snapshot_json, {})
+    scenes = snapshot.get("scenes", [])
+    if scene_index < 0 or scene_index >= len(scenes):
+        raise HTTPException(status_code=404, detail="Scene index out of range")
+
+    scene = scenes[scene_index]
+    text_blocks = scene.get("text_blocks", [])
+
+    block_id = f"live-text-{len(text_blocks)}-{int(datetime.utcnow().timestamp())}"
+    new_block = {
+        "id": block_id,
+        "text": payload.text,
+        "variant": payload.variant,
+        "order_index": len(text_blocks),
+        "widget_ids": [],
+    }
+    if payload.reveal:
+        new_block["reveal"] = True
+        new_block["reveal_delay_ms"] = payload.reveal_delay_ms or 2000
+
+    text_blocks.append(new_block)
+    scene["text_blocks"] = text_blocks
+    snapshot["scenes"] = scenes
+    run.lesson_snapshot_json = dump_json(snapshot)
+    db.commit()
+    db.refresh(run)
+    return serialize_run(run, db=db)
+
+
+class InjectImageRequest(BaseModel):
+    url: str
+
+
+@app.post("/lesson-runs/{lesson_run_id}/scenes/{scene_index}/image")
+def inject_image(
+    lesson_run_id: int,
+    scene_index: int,
+    payload: InjectImageRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Injects an image into a live scene. Appended to the last text block's images or as floating."""
+    run = _get_lesson_run_or_404(lesson_run_id, db)
+    if run.status != "active":
+        raise HTTPException(status_code=409, detail="Lesson run is not active")
+
+    snapshot = load_json(run.lesson_snapshot_json, {})
+    scenes = snapshot.get("scenes", [])
+    if scene_index < 0 or scene_index >= len(scenes):
+        raise HTTPException(status_code=404, detail="Scene index out of range")
+
+    scene = scenes[scene_index]
+    text_blocks = scene.get("text_blocks", [])
+
+    if text_blocks:
+        last_block = text_blocks[-1]
+        images = last_block.get("images", [])
+        images.append(payload.url)
+        last_block["images"] = images
+    else:
+        block_id = f"live-img-{int(datetime.utcnow().timestamp())}"
+        text_blocks.append({
+            "id": block_id,
+            "text": "",
+            "variant": "paragraph",
+            "order_index": 0,
+            "widget_ids": [],
+            "images": [payload.url],
+        })
+
+    scene["text_blocks"] = text_blocks
+    snapshot["scenes"] = scenes
+    run.lesson_snapshot_json = dump_json(snapshot)
+    db.commit()
+    db.refresh(run)
+    return serialize_run(run, db=db)
+
+
+@app.post("/lesson-runs/{lesson_run_id}/participants/{session_id}/claim")
+def claim_guest_progress(
+    lesson_run_id: int,
+    session_id: int,
+    payload: ClaimGuestProgressRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    run = _get_lesson_run_or_404(lesson_run_id, db)
+    guest = _get_participant_state_or_404(lesson_run_id, session_id, db)
+
+    if not guest.is_guest:
+        raise HTTPException(status_code=409, detail="Участник не является гостем")
+
+    target_student = db.query(Student).filter(Student.id == payload.target_student_id).first()
+    if not target_student:
+        raise HTTPException(status_code=404, detail="Ученик не найден")
+
+    existing_target = (
+        db.query(LessonParticipantState)
+        .join(SessionModel, LessonParticipantState.session_id == SessionModel.id)
+        .filter(
+            LessonParticipantState.lesson_run_id == lesson_run_id,
+            SessionModel.student_id == payload.target_student_id,
+        )
+        .first()
+    )
+    if existing_target:
+        raise HTTPException(status_code=409, detail="Ученик уже участвовал в этом уроке")
+
+    new_session = SessionModel(
+        student_id=target_student.id,
+        duration_seconds=_session_config["duration_seconds"],
+        status="active",
+        start_time=datetime.utcnow(),
+    )
+    db.add(new_session)
+    db.flush()
+
+    new_participant = LessonParticipantState(
+        lesson_run_id=lesson_run_id,
+        session_id=new_session.id,
+        current_scene_index=guest.current_scene_index,
+        highest_unlocked_scene_index=guest.highest_unlocked_scene_index,
+        stars_tenths=guest.stars_tenths,
+        activity_points=guest.activity_points,
+        preview_json=guest.preview_json,
+        progress_json=guest.progress_json,
+        progress_version=guest.progress_version,
+        is_guest=False,
+    )
+    db.add(new_participant)
+
+    guest.claimed_by_student_id = target_student.id
+    db.commit()
+    db.refresh(new_participant)
+
+    return {
+        "ok": True,
+        "new_session_id": new_session.id,
+        "target_student": {"id": target_student.id, "name": target_student.name},
+    }
 
 
 @app.post("/lesson-runs/{lesson_run_id}/participants/{session_id}/navigate")
@@ -1225,7 +1809,7 @@ def navigate_participant_scene(
     participant.last_event_at = datetime.utcnow()
     db.commit()
     db.refresh(participant)
-    return serialize_run(run)
+    return serialize_run(run, db=db)
 
 
 @app.post("/lesson-runs/{lesson_run_id}/participants/{session_id}/preview")
@@ -1319,7 +1903,18 @@ def update_widget_state(
     participant.last_event_at = datetime.utcnow()
     db.commit()
     db.refresh(participant)
-    return {"progress": load_json(participant.progress_json, {}), "activity_points": participant.activity_points}
+
+    voice_line = None
+    if current_completed and not previous_completed:
+        from shared.voice_pack import pick as voice_pick
+        event = "correct_first_try" if participant.progress_version <= 1 else "correct_after_struggle"
+        voice_line = voice_pick(event, seed=participant.id)
+
+    return {
+        "progress": load_json(participant.progress_json, {}),
+        "activity_points": participant.activity_points,
+        "voice_line": voice_line,
+    }
 
 
 @app.post("/lesson-mode/code-runs", status_code=201)
@@ -1539,6 +2134,96 @@ def get_task_image(task_id: int, db: DBSession = Depends(get_db)):
     return Response(content=task.image_data, media_type="image/png")
 
 
+@app.post("/uploads/image")
+def upload_image(
+    file: UploadFile,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Accepts a multipart image upload and persists it as an UploadedImage row."""
+    content_type = file.content_type or "image/png"
+    if not content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="Only image files allowed")
+
+    data = file.file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file")
+
+    MAX_SIZE = 10 * 1024 * 1024
+    if len(data) > MAX_SIZE:
+        raise HTTPException(status_code=400, detail="File too large (max 10MB)")
+
+    img = UploadedImage(
+        filename=file.filename,
+        content_type=content_type,
+        data=data,
+    )
+    db.add(img)
+    db.commit()
+    db.refresh(img)
+    return {"id": img.id, "url": f"/api/uploads/image/{img.id}"}
+
+
+@app.get("/uploads/image/{image_id}")
+def get_uploaded_image(image_id: int, db: DBSession = Depends(get_db)):
+    """Returns the raw bytes of a teacher-uploaded image."""
+    img = db.query(UploadedImage).filter(UploadedImage.id == image_id).first()
+    if not img:
+        raise HTTPException(status_code=404, detail="Image not found")
+    return Response(content=img.data, media_type=img.content_type)
+
+
+@app.get("/tasks/{task_id}/hint")
+def get_task_hint(task_id: int, tier: int, student_id: int | None = None, db: DBSession = Depends(get_db)):
+    """Returns one hint variant for the given tier (1/2/3).
+
+    The seed (student_id + task_id + tier) makes the choice stable per student.
+    """
+    from shared.voice_pack import pick as voice_pick
+
+    if tier not in (1, 2, 3):
+        raise HTTPException(status_code=400, detail="Tier must be 1, 2, or 3")
+
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    hints = load_json(task.hints_json, {})
+    tier_key = f"tier_{tier}"
+    tier_hints = hints.get(tier_key, []) if isinstance(hints, dict) else []
+
+    if not tier_hints:
+        raise HTTPException(status_code=404, detail=f"No hints for tier {tier}")
+
+    seed = f"{student_id or 0}-{task_id}-{tier}"
+    text = voice_pick(tier_key, seed=seed) if tier_hints else tier_hints[0]
+    if not text or text == "Идём дальше — у тебя получается.":
+        text = tier_hints[0]
+
+    return {"task_id": task_id, "tier": tier, "text": text}
+
+
+@app.get("/tasks/{task_id}/hint-status")
+def get_hint_status(task_id: int, student_id: int, db: DBSession = Depends(get_db)):
+    """Returns the highest available hint tier based on failed attempts."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    failed_count = (
+        db.query(TaskAttempt)
+        .filter(
+            TaskAttempt.student_id == student_id,
+            TaskAttempt.task_id == task_id,
+            TaskAttempt.is_correct == False,
+        )
+        .count()
+    )
+
+    available_tier = min(failed_count, 3)
+    return {"task_id": task_id, "student_id": student_id, "failed_attempts": failed_count, "available_tier": available_tier}
+
+
 @app.delete("/tasks/{task_id}", status_code=204)
 def delete_task(task_id: int, db: DBSession = Depends(get_db)):
     """Removes a task from the bank.
@@ -1699,6 +2384,7 @@ def list_bank_tasks(
     oge_task_number: int | None = None,
     difficulty: str | None = None,
     topic_slug: str | None = None,
+    q: str | None = None,
     db: DBSession = Depends(get_db),
 ):
     """Lists published bank tasks (answer-free), filterable by number / difficulty / topic."""
@@ -1713,6 +2399,8 @@ def list_bank_tasks(
             .join(TaskTopic, TaskTopic.id == TaskTopicLink.topic_id)
             .filter(TaskTopic.slug == topic_slug)
         )
+    if q:
+        query = query.filter(Task.title.ilike(f"%{q}%"))
     tasks = query.order_by(Task.id.desc()).all()
     result = []
     for task in tasks:
@@ -1723,6 +2411,27 @@ def list_bank_tasks(
         ]
         result.append(_serialize_bank_task(task, topic_titles))
     return result
+
+
+@app.delete("/bank/tasks/{task_id}", status_code=204)
+def delete_bank_task(task_id: int, db: DBSession = Depends(get_db)):
+    """Soft-deletes a bank task by setting bank_status to 'archived'."""
+    task = db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task.bank_status = "archived"
+    db.commit()
+
+
+@app.post("/bank/tasks/{task_id}/publish")
+def publish_bank_task(task_id: int, db: DBSession = Depends(get_db)):
+    """Publishes a bank task by setting bank_status to 'published'."""
+    task = db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task.bank_status = "published"
+    db.commit()
+    return {"ok": True, "task_id": task.id}
 
 
 @app.get("/bank/tasks/{task_id}/widget")
@@ -1742,6 +2451,28 @@ def _primary_topic_slug(task: Task) -> str | None:
     return link.topic.slug if link and link.topic else None
 
 
+def _score_for_attempt(base_pts: float, attempt_number: int) -> float:
+    """Points for a correct answer on the given attempt, rounded UP to 2 dp (student's favour).
+
+    Penalty: each retry halves the value.  1st → 100 %, 2nd → 50 %, 3rd → 25 %, …
+    """
+    raw = base_pts * (0.5 ** (attempt_number - 1))
+    return math.ceil(raw * 100) / 100
+
+
+def _star_prob(attempt_number: int) -> float:
+    """Probability that a flying star is offered on this attempt.  70 % on 1st, halving each retry."""
+    return 0.7 * (0.5 ** (attempt_number - 1))
+
+
+def _apply_grade(total_score: float, intervals: list[dict]) -> str | None:
+    """Returns the grade label for a score given a descending list of {min_score, grade} intervals."""
+    for iv in sorted(intervals, key=lambda x: x["min_score"], reverse=True):
+        if total_score >= iv["min_score"]:
+            return str(iv["grade"])
+    return None
+
+
 def _record_attempt(
     db: DBSession,
     identity: Identity | None,
@@ -1750,16 +2481,37 @@ def _record_attempt(
     correct: bool,
     lesson_run_id: int | None,
     scene_id: int | None,
-) -> None:
+) -> dict | None:
     """Persists a graded answer against the student's roster identity. No-op for anonymous callers.
 
-    This is the single write that feeds both the student cabinet and the teacher dashboard, so it
-    snapshots oge_task_number/topic_slug/stars at grade time and never blocks the grade response.
+    Returns {attempt_number, score_earned, star_available} for the grade response, or None.
     """
     if not (identity and identity.is_student and identity.subject_id):
-        return
+        return None
+
+    # How many times has this student attempted this exact task before?
+    prior_count = (
+        db.query(TaskAttempt)
+        .filter(TaskAttempt.student_id == identity.subject_id, TaskAttempt.task_id == task.id)
+        .count()
+    )
+    attempt_number = prior_count + 1
+
+    base_pts = 1.0
+    if lesson_run_id:
+        score_cfg = (
+            db.query(LessonScoreConfig)
+            .filter(LessonScoreConfig.lesson_run_id == lesson_run_id)
+            .first()
+        )
+        if score_cfg:
+            base_pts = score_cfg.base_points_per_task
+
+    score = _score_for_attempt(base_pts, attempt_number) if correct else 0.0
     stars = task_bank.reward_tenths_for(task) if correct else 0
+    star_available = correct and (random.random() < _star_prob(attempt_number))
     answer_text = None if answer is None else str(answer)[:2000]
+
     db.add(
         TaskAttempt(
             student_id=identity.subject_id,
@@ -1771,9 +2523,14 @@ def _record_attempt(
             answer_text=answer_text,
             is_correct=bool(correct),
             stars_tenths=stars,
+            attempt_number=attempt_number,
+            score_earned=score,
+            star_available=star_available,
+            star_claimed=False,
         )
     )
     db.commit()
+    return {"attempt_number": attempt_number, "score_earned": score, "star_available": star_available}
 
 
 @app.post("/bank/tasks/{task_id}/grade")
@@ -1792,10 +2549,46 @@ def grade_bank_task(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     correct = task_bank.grade_task_answer(task, payload.answer)
-    _record_attempt(db, identity, task, payload.answer, correct, payload.lesson_run_id, payload.scene_id)
+    scoring = _record_attempt(db, identity, task, payload.answer, correct, payload.lesson_run_id, payload.scene_id)
     # [LOGIC-ANCHOR] oge_task_number is returned so the web client can pick the right
     # ui_labels key (task.correct.N / task.incorrect.N) without a second fetch.
-    return {"correct": correct, "oge_task_number": task.oge_task_number}
+    resp: dict = {"correct": correct, "oge_task_number": task.oge_task_number}
+    if scoring:
+        resp.update(scoring)
+    return resp
+
+
+@app.post("/bank/tasks/{task_id}/claim-star")
+def claim_star(
+    task_id: int,
+    identity: Identity = Depends(require_student),
+    db: DBSession = Depends(get_db),
+):
+    """Student claims the flying-star bonus (+0.05) for their most recent correct attempt on a task.
+
+    The server must have flagged star_available=True on that attempt, and it must not have been
+    claimed yet.  A 60-second window prevents retroactive claims after the animation is gone.
+    """
+    from datetime import timezone
+    cutoff = datetime.utcnow() - timedelta(seconds=60)
+    attempt = (
+        db.query(TaskAttempt)
+        .filter(
+            TaskAttempt.student_id == identity.subject_id,
+            TaskAttempt.task_id == task_id,
+            TaskAttempt.star_available == True,  # noqa: E712
+            TaskAttempt.star_claimed == False,   # noqa: E712
+            TaskAttempt.created_at >= cutoff,
+        )
+        .order_by(TaskAttempt.created_at.desc())
+        .first()
+    )
+    if not attempt:
+        raise HTTPException(status_code=404, detail="No claimable star found")
+    attempt.score_earned = round(attempt.score_earned + 0.05, 2)
+    attempt.star_claimed = True
+    db.commit()
+    return {"score_earned": attempt.score_earned, "claimed": True}
 
 
 # ---------------------------------------------------------------------------
@@ -1844,6 +2637,9 @@ def preview_template(
     if not t:
         raise HTTPException(status_code=404, detail="Template not found")
     tj = load_json(t.template_json, {})
+    errors = template_engine.validate_slots(tj, payload.slot_values)
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
     return template_engine.preview(tj, payload.slot_values, payload.extra_text)
 
 
@@ -1864,6 +2660,11 @@ def generate_from_template(
     t = db.query(TaskTemplate).filter(TaskTemplate.id == template_id).first()
     if not t:
         raise HTTPException(status_code=404, detail="Template not found")
+
+    tj = load_json(t.template_json, {})
+    errors = template_engine.validate_slots(tj, payload.slot_values)
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
 
     task = template_engine.generate_variant(db, t, payload.slot_values, payload.extra_text)
     db.commit()
@@ -1960,25 +2761,30 @@ def _student_stats(db: DBSession, student: Student) -> dict:
     total = len(attempts)
     correct = sum(1 for a in attempts if a.is_correct)
     unique_tasks = len({a.task_id for a in attempts if a.task_id})
+    total_score = round(sum(a.score_earned or 0.0 for a in attempts), 2)
 
     by_oge: dict[int, dict] = {}
     by_topic: dict[str, dict] = {}
     timeline: dict[str, dict] = {}
     for a in attempts:
         ok = 1 if a.is_correct else 0
+        sc = a.score_earned or 0.0
         if a.oge_task_number is not None:
-            d = by_oge.setdefault(a.oge_task_number, {"attempts": 0, "correct": 0})
+            d = by_oge.setdefault(a.oge_task_number, {"attempts": 0, "correct": 0, "score": 0.0})
             d["attempts"] += 1
             d["correct"] += ok
+            d["score"] += sc
         if a.topic_slug:
-            d = by_topic.setdefault(a.topic_slug, {"attempts": 0, "correct": 0})
+            d = by_topic.setdefault(a.topic_slug, {"attempts": 0, "correct": 0, "score": 0.0})
             d["attempts"] += 1
             d["correct"] += ok
+            d["score"] += sc
         if a.created_at:
             day = a.created_at.date().isoformat()
-            d = timeline.setdefault(day, {"attempts": 0, "correct": 0})
+            d = timeline.setdefault(day, {"attempts": 0, "correct": 0, "score": 0.0})
             d["attempts"] += 1
             d["correct"] += ok
+            d["score"] += sc
 
     # Resolve topic titles in one query.
     titles: dict[str, str] = {}
@@ -1988,19 +2794,22 @@ def _student_stats(db: DBSession, student: Student) -> dict:
 
     by_oge_list = [
         {"oge_task_number": k, "attempts": v["attempts"], "correct": v["correct"],
-         "accuracy": _accuracy(v["correct"], v["attempts"])}
+         "accuracy": _accuracy(v["correct"], v["attempts"]),
+         "score_earned": round(v["score"], 2)}
         for k, v in sorted(by_oge.items())
     ]
     by_topic_list = [
         {"topic_slug": slug, "title": titles.get(slug, slug),
          "attempts": v["attempts"], "correct": v["correct"],
          "accuracy": _accuracy(v["correct"], v["attempts"]),
+         "score_earned": round(v["score"], 2),
          "mastered": v["attempts"] >= _MASTERY_MIN_ATTEMPTS
                      and _accuracy(v["correct"], v["attempts"]) >= _MASTERY_MIN_ACCURACY}
         for slug, v in sorted(by_topic.items(), key=lambda kv: -kv[1]["attempts"])
     ]
     timeline_list = [
-        {"date": day, "attempts": v["attempts"], "correct": v["correct"]}
+        {"date": day, "attempts": v["attempts"], "correct": v["correct"],
+         "score": round(v["score"], 2)}
         for day, v in sorted(timeline.items())
     ]
 
@@ -2024,6 +2833,7 @@ def _student_stats(db: DBSession, student: Student) -> dict:
             "stars_tenths": stars_tenths,
             "lessons": lessons,
             "mastered_topics": sum(1 for t in by_topic_list if t["mastered"]),
+            "total_score": total_score,
         },
         "by_oge": by_oge_list,
         "by_topic": by_topic_list,
@@ -2038,6 +2848,93 @@ def my_stats(identity: Identity = Depends(require_student), db: DBSession = Depe
     if not student:
         raise HTTPException(status_code=404, detail="Ученик не найден")
     return _student_stats(db, student)
+
+
+@app.get("/me/homework")
+def my_homework(identity: Identity = Depends(require_student), db: DBSession = Depends(get_db)):
+    """Returns uncompleted homework runs and missed lessons for the signed-in student's class.
+
+    Homework = runs whose snapshot contains at least one scene with scene_type="homework".
+    Missed = runs for the student's class where the student has no participant record.
+    """
+    student = db.query(Student).filter(Student.id == identity.subject_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Ученик не найден")
+
+    class_name = student.class_name
+    all_class_runs = (
+        db.query(LessonRun)
+        .filter(LessonRun.class_name == class_name)
+        .order_by(LessonRun.started_at.desc())
+        .all()
+    )
+
+    student_sessions = (
+        db.query(SessionModel.id)
+        .filter(SessionModel.student_id == student.id)
+        .all()
+    )
+    student_session_ids = [s.id for s in student_sessions]
+
+    homework_items = []
+    missed_items = []
+
+    for run in all_class_runs:
+        snapshot = load_json(run.lesson_snapshot_json, {})
+        scenes = snapshot.get("scenes", [])
+        has_homework_scene = any(
+            s.get("scene_type") == "homework" for s in scenes if isinstance(s, dict)
+        )
+
+        participant = None
+        if student_session_ids:
+            participant = (
+                db.query(LessonParticipantState)
+                .filter(
+                    LessonParticipantState.lesson_run_id == run.id,
+                    LessonParticipantState.session_id.in_(student_session_ids),
+                )
+                .first()
+            )
+
+        if has_homework_scene:
+            completed = False
+            stars = 0
+            if participant:
+                progress = load_json(participant.progress_json, {})
+                homework_scenes = [s for s in scenes if isinstance(s, dict) and s.get("scene_type") == "homework"]
+                total_widgets = sum(len(s.get("widgets", [])) for s in homework_scenes)
+                solved = 0
+                for s in homework_scenes:
+                    scene_id = str(s.get("id", ""))
+                    scene_progress = progress.get(scene_id, {})
+                    for w_state in scene_progress.values():
+                        if isinstance(w_state, dict) and w_state.get("completed"):
+                            solved += 1
+                completed = total_widgets > 0 and solved >= total_widgets
+                stars = participant.stars_tenths or 0
+
+            homework_items.append({
+                "run_id": run.id,
+                "lesson_title": run.lesson.title if run.lesson else "",
+                "class_name": run.class_name,
+                "status": run.status,
+                "completed": completed,
+                "stars_tenths": stars,
+                "started_at": run.started_at.isoformat() if run.started_at else None,
+                "ended_at": run.ended_at.isoformat() if run.ended_at else None,
+            })
+        elif not participant:
+            missed_items.append({
+                "run_id": run.id,
+                "lesson_title": run.lesson.title if run.lesson else "",
+                "class_name": run.class_name,
+                "status": run.status,
+                "started_at": run.started_at.isoformat() if run.started_at else None,
+                "ended_at": run.ended_at.isoformat() if run.ended_at else None,
+            })
+
+    return {"homework": homework_items, "missed": missed_items}
 
 
 @app.get("/teacher/students/{student_id}/stats")
@@ -2087,7 +2984,7 @@ def teacher_overview(
         else []
     )
 
-    per: dict[int, dict] = {sid: {"attempts": 0, "correct": 0, "stars": 0, "runs": set()} for sid in ids}
+    per: dict[int, dict] = {sid: {"attempts": 0, "correct": 0, "stars": 0, "runs": set(), "score": 0.0} for sid in ids}
     by_oge: dict[int, dict] = {}
     by_topic: dict[str, dict] = {}
     for a in attempts:
@@ -2095,6 +2992,7 @@ def teacher_overview(
         p = per[a.student_id]
         p["attempts"] += 1
         p["correct"] += ok
+        p["score"] += a.score_earned or 0.0
         if a.oge_task_number is not None:
             d = by_oge.setdefault(a.oge_task_number, {"attempts": 0, "correct": 0})
             d["attempts"] += 1
@@ -2127,6 +3025,7 @@ def teacher_overview(
             "accuracy": acc,
             "stars_tenths": p["stars"],
             "lessons": len(p["runs"]),
+            "total_score": round(p["score"], 2),
             "last_seen": s.last_seen.isoformat() if s.last_seen else None,
             "at_risk": at_risk,
         })
@@ -2158,6 +3057,358 @@ def teacher_overview(
             for k, v in sorted(by_topic.items(), key=lambda kv: -kv[1]["attempts"])
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# Lesson-run statistics (per-session breakdown for teacher)
+# ---------------------------------------------------------------------------
+
+def _serialize_score_config(cfg: LessonScoreConfig) -> dict:
+    return {
+        "id": cfg.id,
+        "teacher_id": cfg.teacher_id,
+        "lesson_run_id": cfg.lesson_run_id,
+        "name": cfg.name,
+        "base_points_per_task": cfg.base_points_per_task,
+        "intervals": load_json(cfg.intervals_json, []),
+        "created_at": cfg.created_at.isoformat() if cfg.created_at else None,
+    }
+
+
+@app.get("/teacher/lessons/{lesson_run_id}/stats")
+def lesson_run_stats(
+    lesson_run_id: int,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Per-task, per-student breakdown for a lesson run.
+
+    Returns a grid: rows = students, columns = tasks attempted in this run.
+    Includes the score config attached to this run if one exists.
+    """
+    run = db.query(LessonRun).filter(LessonRun.id == lesson_run_id).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="Урок не найден")
+
+    attempts = (
+        db.query(TaskAttempt)
+        .filter(TaskAttempt.lesson_run_id == lesson_run_id)
+        .order_by(TaskAttempt.student_id, TaskAttempt.created_at)
+        .all()
+    )
+
+    # Score config for this run (if any)
+    cfg = db.query(LessonScoreConfig).filter(LessonScoreConfig.lesson_run_id == lesson_run_id).first()
+    intervals = load_json(cfg.intervals_json, []) if cfg else []
+
+    # Group by student, then by task (last attempt wins for scoring)
+    from collections import defaultdict
+    student_tasks: dict[int, dict[int, TaskAttempt]] = defaultdict(dict)
+    student_ids: list[int] = []
+    for a in attempts:
+        if a.student_id not in student_tasks:
+            student_ids.append(a.student_id)
+        student_tasks[a.student_id][a.task_id or -a.id] = a  # last attempt per task
+
+    # Fetch student names
+    students_map = {
+        s.id: s
+        for s in db.query(Student).filter(Student.id.in_(student_ids)).all()
+    } if student_ids else {}
+
+    # All unique task_ids seen
+    all_task_ids = sorted({a.task_id for a in attempts if a.task_id})
+
+    by_task_acc: dict[int, dict] = {}
+    for a in attempts:
+        if not a.task_id:
+            continue
+        d = by_task_acc.setdefault(a.task_id, {
+            "task_id": a.task_id,
+            "oge_task_number": a.oge_task_number,
+            "total_students": 0,
+            "correct_count": 0,
+            "total_score": 0.0,
+        })
+        d["total_students"] += 1
+        if a.is_correct:
+            d["correct_count"] += 1
+        d["total_score"] += a.score_earned or 0.0
+
+    student_rows = []
+    for sid in student_ids:
+        s = students_map.get(sid)
+        task_map = student_tasks[sid]
+        tasks_out = [
+            {
+                "task_id": a.task_id,
+                "oge_task_number": a.oge_task_number,
+                "attempt_number": a.attempt_number,
+                "is_correct": a.is_correct,
+                "score_earned": a.score_earned,
+                "star_claimed": a.star_claimed,
+            }
+            for a in task_map.values()
+        ]
+        total_score = round(sum(a.score_earned or 0.0 for a in task_map.values()), 2)
+        correct_count = sum(1 for a in task_map.values() if a.is_correct)
+        grade = _apply_grade(total_score, intervals) if intervals else None
+        student_rows.append({
+            "id": sid,
+            "name": s.name if s else str(sid),
+            "class_name": s.class_name if s else "",
+            "tasks": tasks_out,
+            "total_score": total_score,
+            "correct_count": correct_count,
+            "grade": grade,
+        })
+
+    by_task_list = [
+        {**v, "avg_score": round(v["total_score"] / v["total_students"], 2) if v["total_students"] else 0.0}
+        for v in sorted(by_task_acc.values(), key=lambda x: x.get("oge_task_number") or 9999)
+    ]
+
+    return {
+        "lesson_run_id": lesson_run_id,
+        "students": student_rows,
+        "by_task": by_task_list,
+        "config": _serialize_score_config(cfg) if cfg else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Score configs — grade-interval tables (teacher CRUD)
+# ---------------------------------------------------------------------------
+
+class ScoreIntervalIn(BaseModel):
+    min_score: float
+    grade: str
+
+
+class ScoreConfigCreate(BaseModel):
+    lesson_run_id: int | None = None
+    name: str | None = None
+    base_points_per_task: float = Field(default=1.0, ge=0.1)
+    intervals: list[ScoreIntervalIn] = []
+
+
+@app.get("/teacher/score-configs")
+def list_score_configs(
+    lesson_run_id: int | None = None,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Lists the teacher's score configs, optionally filtered by lesson_run_id."""
+    q = db.query(LessonScoreConfig).filter(LessonScoreConfig.teacher_id == teacher.teacher_id)
+    if lesson_run_id is not None:
+        q = q.filter(LessonScoreConfig.lesson_run_id == lesson_run_id)
+    return [_serialize_score_config(c) for c in q.order_by(LessonScoreConfig.created_at.desc()).all()]
+
+
+@app.post("/teacher/score-configs", status_code=201)
+def create_score_config(
+    payload: ScoreConfigCreate,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Creates a new score config (grade-interval table) for a lesson run or as a preset."""
+    cfg = LessonScoreConfig(
+        teacher_id=teacher.teacher_id,
+        lesson_run_id=payload.lesson_run_id,
+        name=payload.name,
+        base_points_per_task=payload.base_points_per_task,
+        intervals_json=dump_json(
+            sorted([iv.model_dump() for iv in payload.intervals], key=lambda x: x["min_score"], reverse=True)
+        ),
+        created_at=datetime.utcnow(),
+    )
+    db.add(cfg)
+    db.commit()
+    db.refresh(cfg)
+    return _serialize_score_config(cfg)
+
+
+@app.put("/teacher/score-configs/{config_id}")
+def update_score_config(
+    config_id: int,
+    payload: ScoreConfigCreate,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Updates an existing score config."""
+    cfg = db.query(LessonScoreConfig).filter(
+        LessonScoreConfig.id == config_id,
+        LessonScoreConfig.teacher_id == teacher.teacher_id,
+    ).first()
+    if not cfg:
+        raise HTTPException(status_code=404, detail="Config not found")
+    cfg.lesson_run_id = payload.lesson_run_id
+    cfg.name = payload.name
+    cfg.base_points_per_task = payload.base_points_per_task
+    cfg.intervals_json = dump_json(
+        sorted([iv.model_dump() for iv in payload.intervals], key=lambda x: x["min_score"], reverse=True)
+    )
+    db.commit()
+    return _serialize_score_config(cfg)
+
+
+@app.delete("/teacher/score-configs/{config_id}")
+def delete_score_config(
+    config_id: int,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    cfg = db.query(LessonScoreConfig).filter(
+        LessonScoreConfig.id == config_id,
+        LessonScoreConfig.teacher_id == teacher.teacher_id,
+    ).first()
+    if not cfg:
+        raise HTTPException(status_code=404, detail="Config not found")
+    db.delete(cfg)
+    db.commit()
+    return {"ok": True, "deleted": config_id}
+
+
+# ---------------------------------------------------------------------------
+# Excel export
+# ---------------------------------------------------------------------------
+
+@app.get("/teacher/export/excel")
+def export_excel(
+    class_name: str | None = None,
+    lesson_run_id: int | None = None,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Exports student statistics as a formatted Excel workbook.
+
+    If lesson_run_id is given: per-task grade sheet for that run.
+    If class_name is given (or neither): class-wide summary sheet.
+    """
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+
+    HEADER_FONT = Font(bold=True, color="FFFFFF")
+    HEADER_FILL = PatternFill("solid", fgColor="3B5BDB")
+    CENTER = Alignment(horizontal="center", vertical="center")
+
+    def _header_row(ws, values: list[str], row: int = 1):
+        for col, val in enumerate(values, 1):
+            cell = ws.cell(row=row, column=col, value=val)
+            cell.font = HEADER_FONT
+            cell.fill = HEADER_FILL
+            cell.alignment = CENTER
+
+    def _autofit(ws):
+        for col in ws.columns:
+            max_len = max((len(str(c.value or "")) for c in col), default=8)
+            ws.column_dimensions[get_column_letter(col[0].column)].width = min(max_len + 4, 40)
+
+    if lesson_run_id:
+        # --- Per-lesson-run sheet ---
+        ws.title = "Урок"
+        run = db.query(LessonRun).filter(LessonRun.id == lesson_run_id).first()
+
+        attempts = (
+            db.query(TaskAttempt)
+            .filter(TaskAttempt.lesson_run_id == lesson_run_id)
+            .order_by(TaskAttempt.student_id, TaskAttempt.created_at)
+            .all()
+        )
+        cfg = db.query(LessonScoreConfig).filter(LessonScoreConfig.lesson_run_id == lesson_run_id).first()
+        intervals = load_json(cfg.intervals_json, []) if cfg else []
+
+        from collections import defaultdict
+        student_tasks: dict[int, dict] = defaultdict(dict)
+        student_order: list[int] = []
+        all_task_ids_set: set = set()
+        for a in attempts:
+            if a.student_id not in student_tasks:
+                student_order.append(a.student_id)
+            student_tasks[a.student_id][a.task_id or -a.id] = a
+            if a.task_id:
+                all_task_ids_set.add((a.oge_task_number or 0, a.task_id))
+
+        ordered_tasks = [tid for _, tid in sorted(all_task_ids_set)]
+        oge_map = {a.task_id: a.oge_task_number for a in attempts if a.task_id}
+
+        students_map = {
+            s.id: s
+            for s in db.query(Student).filter(Student.id.in_(student_order)).all()
+        } if student_order else {}
+
+        headers = ["Ученик", "Класс"] + [
+            f"Зад.{oge_map.get(tid, tid)}" for tid in ordered_tasks
+        ] + ["Итого", "Верно", "Оценка"]
+        _header_row(ws, headers)
+
+        for r, sid in enumerate(student_order, 2):
+            s = students_map.get(sid)
+            row_vals: list = [s.name if s else str(sid), s.class_name if s else ""]
+            task_map = student_tasks[sid]
+            total_score = 0.0
+            correct_count = 0
+            for tid in ordered_tasks:
+                a = task_map.get(tid)
+                if a:
+                    sc = a.score_earned or 0.0
+                    total_score += sc
+                    correct_count += int(a.is_correct)
+                    row_vals.append(f"{sc:.2f}" + (f" (п.{a.attempt_number})" if a.attempt_number > 1 else ""))
+                else:
+                    row_vals.append("—")
+            total_score = round(total_score, 2)
+            grade = _apply_grade(total_score, intervals) if intervals else "—"
+            row_vals += [total_score, correct_count, grade]
+            for col, val in enumerate(row_vals, 1):
+                ws.cell(row=r, column=col, value=val)
+    else:
+        # --- Class summary sheet ---
+        ws.title = "Сводка по классу"
+        norm = class_name.strip().upper() if class_name else None
+        roster_q = db.query(Student)
+        if norm:
+            roster_q = roster_q.filter(Student.class_name == norm)
+        students = roster_q.order_by(Student.class_name, Student.name).all()
+        ids = [s.id for s in students]
+        attempts_all = (
+            db.query(TaskAttempt).filter(TaskAttempt.student_id.in_(ids)).all() if ids else []
+        )
+        per: dict[int, dict] = {sid: {"attempts": 0, "correct": 0, "score": 0.0} for sid in ids}
+        for a in attempts_all:
+            p = per[a.student_id]
+            p["attempts"] += 1
+            if a.is_correct:
+                p["correct"] += 1
+            p["score"] += a.score_earned or 0.0
+
+        headers = ["Ученик", "Класс", "Решений", "Верно", "Точность", "Итого баллов"]
+        _header_row(ws, headers)
+        for r, s in enumerate(students, 2):
+            p = per[s.id]
+            acc = round(p["correct"] / p["attempts"] * 100, 1) if p["attempts"] else 0.0
+            ws.cell(row=r, column=1, value=s.name)
+            ws.cell(row=r, column=2, value=s.class_name)
+            ws.cell(row=r, column=3, value=p["attempts"])
+            ws.cell(row=r, column=4, value=p["correct"])
+            ws.cell(row=r, column=5, value=f"{acc}%")
+            ws.cell(row=r, column=6, value=round(p["score"], 2))
+
+    _autofit(ws)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    filename = f"teachereye_stats_{lesson_run_id or class_name or 'all'}.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 # ---------------------------------------------------------------------------

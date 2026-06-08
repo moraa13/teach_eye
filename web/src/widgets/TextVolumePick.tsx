@@ -15,7 +15,7 @@ type Cfg = {
 /**
  * Task 1 — text volume. The student clicks which word was erased; the clicked word is the answer.
  */
-export default function TextVolumePick({ widget, lessonRunId, sceneId, onCorrect }: WidgetProps) {
+export default function TextVolumePick({ widget, lessonRunId, sceneId, onCorrect, onWrong }: WidgetProps) {
   const cfg = widget.config as unknown as Cfg;
   const words = cfg.words ?? [];
   const [picked, setPicked] = useState<string | null>(null);
@@ -29,7 +29,10 @@ export default function TextVolumePick({ widget, lessonRunId, sceneId, onCorrect
     setPicked(w);
     const ok = await submit(w);
     if (ok) setTimeout(() => onCorrect?.(), 800);
-    else setTimeout(() => reset(), 1200);
+    else {
+      onWrong?.();
+      setTimeout(() => reset(), 1200);
+    }
   }
 
   function chipClass(w: string): string {

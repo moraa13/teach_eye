@@ -4,37 +4,44 @@ import type { Lesson } from "../types";
 
 const CACHE_TTL_MS = 60_000;
 
+type LessonFilters = {
+  q: string;
+  grade_band: string;
+  author: string;
+};
+
 type LessonsStore = {
-  // Data
   lessons: Lesson[];
   activeLesson: Lesson | null;
 
-  // Loading state
   lessonsLoading: boolean;
   activeLessonLoading: boolean;
   lessonsError: string | null;
   activeLessonError: string | null;
 
-  // Cache timestamps
   lessonsFetchedAt: number | null;
   activeLessonFetchedAt: number | null;
 
-  // Actions
+  lessonFilters: LessonFilters;
+  authors: string[];
+
   fetchLessons: (force?: boolean) => Promise<void>;
   fetchLesson: (id: number, force?: boolean) => Promise<void>;
   setActiveLesson: (lesson: Lesson | null) => void;
 
-  // Mutations
   createLesson: (payload: unknown) => Promise<Lesson>;
   updateLesson: (id: number, payload: unknown) => Promise<void>;
 
-  // Cache control
+  setLessonFilter: (key: keyof LessonFilters, value: string) => void;
+  deleteLesson: (id: number) => Promise<void>;
+  assignAuthor: (id: number, author_name: string) => Promise<void>;
+  fetchAuthors: () => Promise<void>;
+
   isLessonsStale: () => boolean;
   invalidateLessons: () => void;
 };
 
 export const useLessonsStore = create<LessonsStore>((set, get) => ({
-  // Initial state
   lessons: [],
   activeLesson: null,
 
@@ -46,15 +53,24 @@ export const useLessonsStore = create<LessonsStore>((set, get) => ({
   lessonsFetchedAt: null,
   activeLessonFetchedAt: null,
 
-  // Fetch all lessons. Skips if cache is fresh.
+  lessonFilters: { q: "", grade_band: "", author: "" },
+  authors: [],
+
   fetchLessons: async (force = false) => {
-    const { lessonsLoading, lessonsFetchedAt } = get();
+    const { lessonsLoading, lessonsFetchedAt, lessonFilters } = get();
     if (lessonsLoading) return;
     if (!force && lessonsFetchedAt && Date.now() - lessonsFetchedAt < CACHE_TTL_MS) return;
 
     set({ lessonsLoading: true, lessonsError: null });
     try {
-      const lessons = await lessonApi.list();
+      const params: Record<string, string> = {};
+      if (lessonFilters.q) params.q = lessonFilters.q;
+      if (lessonFilters.grade_band) params.grade_band = lessonFilters.grade_band;
+      if (lessonFilters.author) params.author = lessonFilters.author;
+
+      const lessons = Object.keys(params).length > 0
+        ? await lessonApi.listFiltered(params)
+        : await lessonApi.list();
       set({ lessons, lessonsFetchedAt: Date.now(), lessonsLoading: false });
     } catch (e: unknown) {
       set({
@@ -64,11 +80,9 @@ export const useLessonsStore = create<LessonsStore>((set, get) => ({
     }
   },
 
-  // Fetch a single lesson by ID. Updates activeLesson.
   fetchLesson: async (id, force = false) => {
     const { activeLessonLoading, activeLesson, activeLessonFetchedAt } = get();
     if (activeLessonLoading) return;
-    // If already have this lesson and cache is fresh, skip.
     if (!force && activeLesson?.id === id && activeLessonFetchedAt && Date.now() - activeLessonFetchedAt < CACHE_TTL_MS) {
       return;
     }
@@ -85,17 +99,14 @@ export const useLessonsStore = create<LessonsStore>((set, get) => ({
     }
   },
 
-  // Set active lesson directly (e.g., from cache or after mutation).
   setActiveLesson: (lesson) => set({ activeLesson: lesson }),
 
-  // Create a new lesson and add it to the list.
   createLesson: async (payload) => {
     const lesson = await lessonApi.create(payload);
     set((state) => ({ lessons: [...state.lessons, lesson] }));
     return lesson;
   },
 
-  // Update an existing lesson in the list and activeLesson if it matches.
   updateLesson: async (id, payload) => {
     const lesson = await lessonApi.update(id, payload);
     set((state) => ({
@@ -104,12 +115,48 @@ export const useLessonsStore = create<LessonsStore>((set, get) => ({
     }));
   },
 
-  // Cache staleness check
+  setLessonFilter: (key, value) => {
+    set((state) => ({
+      lessonFilters: { ...state.lessonFilters, [key]: value },
+    }));
+    get().fetchLessons(true);
+  },
+
+  deleteLesson: async (id) => {
+    try {
+      await lessonApi.deleteLesson(id);
+      set((state) => ({
+        lessons: state.lessons.filter((l) => l.id !== id),
+      }));
+      get().fetchLessons(true);
+    } catch (e) {
+      console.error("Failed to delete lesson:", e);
+      throw e;
+    }
+  },
+
+  assignAuthor: async (id, author_name) => {
+    await lessonApi.assignAuthor(id, author_name);
+    set((state) => ({
+      lessons: state.lessons.map((l) =>
+        l.id === id ? { ...l, author_name } : l
+      ),
+    }));
+  },
+
+  fetchAuthors: async () => {
+    try {
+      const authors = await lessonApi.listAuthors();
+      set({ authors });
+    } catch {
+      // silent
+    }
+  },
+
   isLessonsStale: () => {
     const { lessonsFetchedAt } = get();
     return !lessonsFetchedAt || Date.now() - lessonsFetchedAt >= CACHE_TTL_MS;
   },
 
-  // Manual cache invalidation
   invalidateLessons: () => set({ lessonsFetchedAt: null }),
 }));

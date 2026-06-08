@@ -11,6 +11,7 @@ from sqlalchemy import (
     Boolean,
     Column,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -46,6 +47,33 @@ def _set_sqlite_pragma(dbapi_connection, connection_record):
 Base = declarative_base()
 
 
+class Teacher(Base):
+    """A teacher account with email/password authentication.
+
+    Each teacher has isolated data: their own students, lessons, and messages.
+    Admin teachers (is_admin=True) can manage other teachers and view school-wide statistics.
+    """
+
+    __tablename__ = "teachers"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False, unique=True, index=True)
+    email = Column(String, nullable=True)
+    password_hash = Column(String, nullable=False)
+    password_salt = Column(String, nullable=False)
+    avatar_url = Column(String, nullable=True)
+    is_admin = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    last_login_at = Column(DateTime, nullable=True)
+
+    students = relationship("Student", back_populates="teacher")
+    lessons = relationship("Lesson", back_populates="teacher")
+    sent_messages = relationship("Message", foreign_keys="Message.from_teacher_id", back_populates="from_teacher")
+    received_messages = relationship("Message", foreign_keys="Message.to_teacher_id", back_populates="to_teacher")
+    sent_shares = relationship("LessonShare", foreign_keys="LessonShare.from_teacher_id", back_populates="from_teacher")
+    received_shares = relationship("LessonShare", foreign_keys="LessonShare.to_teacher_id", back_populates="to_teacher")
+
+
 class Student(Base):
     """Represents a registered student in the system.
 
@@ -65,6 +93,7 @@ class Student(Base):
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=False)
     class_name = Column(String, nullable=False, default="")
+    teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     # [LOGIC-ANCHOR] last_seen drives the online indicator in the admin dashboard.
     # NULL means the student has never sent a heartbeat (pre-Session 5 records).
@@ -77,6 +106,7 @@ class Student(Base):
     pin_hash = Column(String, nullable=True)
     pin_salt = Column(String, nullable=True)
 
+    teacher = relationship("Teacher", back_populates="students")
     sessions = relationship("Session", back_populates="student")
 
 
@@ -122,6 +152,7 @@ class Task(Base):
     template_id = Column(Integer, ForeignKey("task_templates.id"), nullable=True)
     variant_seed = Column(String, nullable=True)                  # seed used to generate this variant
     content_hash = Column(String, nullable=True, index=True)      # normalized(stem+answer) hash for dedupe
+    hints_json = Column(Text, nullable=True)                      # 3-tier hint ladder for Socratic hints
 
     submissions = relationship("Submission", back_populates="task")
     topic_links = relationship("TaskTopicLink", back_populates="task", cascade="all, delete-orphan")
@@ -183,7 +214,7 @@ class Submission(Base):
 class Lesson(Base):
     """Reusable lesson content for Lesson Mode.
 
-    A lesson belongs to the shared school library and is composed of ordered scenes.
+    A lesson belongs to a specific teacher and is composed of ordered scenes.
     Tags, scene layouts, and widget configs are stored as JSON text for flexibility while
     the product is still discovering its ideal authoring model.
     """
@@ -192,6 +223,7 @@ class Lesson(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String, nullable=False)
+    teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
     grade_band = Column(String, nullable=True)
     topic = Column(String, nullable=True)
     level = Column(String, nullable=True)
@@ -203,6 +235,7 @@ class Lesson(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+    teacher = relationship("Teacher", back_populates="lessons")
     scenes = relationship("LessonScene", back_populates="lesson", cascade="all, delete-orphan")
     runs = relationship("LessonRun", back_populates="lesson")
 
@@ -274,6 +307,9 @@ class LessonRun(Base):
     started_at = Column(DateTime, default=datetime.utcnow)
     ended_at = Column(DateTime, nullable=True)
 
+    live_comment = Column(Text, nullable=True)
+    quiz_json = Column(Text, nullable=True)
+
     lesson = relationship("Lesson", back_populates="runs")
     participants = relationship("LessonParticipantState", back_populates="lesson_run", cascade="all, delete-orphan")
 
@@ -304,6 +340,8 @@ class LessonParticipantState(Base):
     progress_version = Column(Integer, default=0)
     last_event_at = Column(DateTime, default=datetime.utcnow)
     last_preview_at = Column(DateTime, nullable=True)
+    is_guest = Column(Boolean, nullable=False, default=False)
+    claimed_by_student_id = Column(Integer, ForeignKey("students.id"), nullable=True)
 
     lesson_run = relationship("LessonRun", back_populates="participants")
     session = relationship("Session", back_populates="lesson_participant_states")
@@ -478,8 +516,8 @@ class AuthToken(Base):
     """A bearer token tying a client to one identity (teacher or a specific student).
 
     subject_type is "teacher" or "student". For students, subject_id is the Student.id
-    so every authenticated request resolves to a persistent roster identity. For the
-    single teacher account subject_id is NULL (multi-teacher is a future extension).
+    so every authenticated request resolves to a persistent roster identity. For teachers,
+    teacher_id points to the Teacher.id and subject_id is NULL.
     expires_at lets stale tokens be rejected; revoking is just deleting the row.
     """
 
@@ -492,7 +530,8 @@ class AuthToken(Base):
     # [LOGIC-ANCHOR] token is the opaque secret the client sends as `Authorization: Bearer`.
     token = Column(String, nullable=False, unique=True, index=True)
     subject_type = Column(String, nullable=False)          # teacher | student
-    subject_id = Column(Integer, nullable=True)            # Student.id for students; NULL for the teacher
+    subject_id = Column(Integer, nullable=True)            # Student.id for students; NULL for teachers
+    teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=True)  # Teacher.id for teacher tokens
     created_at = Column(DateTime, default=datetime.utcnow)
     expires_at = Column(DateTime, nullable=True)
     last_used_at = Column(DateTime, nullable=True)
@@ -524,10 +563,38 @@ class TaskAttempt(Base):
     answer_text = Column(Text, nullable=True)
     is_correct = Column(Boolean, nullable=False, default=False)
     stars_tenths = Column(Integer, nullable=False, default=0)
+    # Scoring: populated at grade time (migration 021).
+    attempt_number = Column(Integer, nullable=False, default=1)   # 1-based ordinal for (student,task)
+    score_earned = Column(Float, nullable=False, default=0.0)     # post-penalty points
+    star_available = Column(Boolean, nullable=False, default=False)  # server offered a flying star
+    star_claimed = Column(Boolean, nullable=False, default=False)    # student collected the bonus
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
     student = relationship("Student")
     task = relationship("Task")
+
+
+class LessonScoreConfig(Base):
+    """Teacher-defined scoring rules for a lesson run (or a reusable preset).
+
+    intervals_json holds a JSON array of {min_score, grade} objects sorted descending by
+    min_score, e.g. [{"min_score": 14, "grade": "5"}, {"min_score": 11, "grade": "4"}, ...].
+    The grade returned for a student is the first entry whose min_score ≤ student total_score.
+    """
+
+    __tablename__ = "lesson_score_configs"
+    __table_args__ = (
+        Index("ix_lsc_teacher", "teacher_id"),
+        Index("ix_lsc_lesson_run", "lesson_run_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=True)
+    lesson_run_id = Column(Integer, ForeignKey("lesson_runs.id"), nullable=True)
+    name = Column(String, nullable=True)
+    base_points_per_task = Column(Float, nullable=False, default=1.0)
+    intervals_json = Column(Text, nullable=True)   # JSON: [{min_score, grade}] desc
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class UiLabel(Base):
@@ -551,3 +618,68 @@ class UiLabel(Base):
     status = Column(String, nullable=False, default="active")      # active | draft | retired
     model = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class UploadedImage(Base):
+    """A teacher-uploaded image (screenshot, diagram) attached to lesson text blocks.
+
+    Stored as raw bytes in SQLite; served via GET /uploads/image/{id}. The URL returned
+    by POST /uploads/image points here so the board can reference images by ID.
+    """
+
+    __tablename__ = "uploaded_images"
+
+    id = Column(Integer, primary_key=True, index=True)
+    filename = Column(String, nullable=True)
+    content_type = Column(String, default="image/png")
+    data = Column(LargeBinary, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Message(Base):
+    """A direct message between two teachers.
+
+    Messages are private and only visible to the sender and recipient.
+    read_at is NULL until the recipient opens the conversation.
+    """
+
+    __tablename__ = "messages"
+    __table_args__ = (
+        Index("ix_messages_from_teacher", "from_teacher_id"),
+        Index("ix_messages_to_teacher", "to_teacher_id"),
+        Index("ix_messages_created", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    from_teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
+    to_teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
+    body = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    read_at = Column(DateTime, nullable=True)
+
+    from_teacher = relationship("Teacher", foreign_keys=[from_teacher_id], back_populates="sent_messages")
+    to_teacher = relationship("Teacher", foreign_keys=[to_teacher_id], back_populates="received_messages")
+
+
+class LessonShare(Base):
+    """A lesson shared from one teacher to another.
+
+    The recipient can copy the shared lesson into their own library.
+    """
+
+    __tablename__ = "lesson_shares"
+    __table_args__ = (
+        Index("ix_lesson_shares_from_teacher", "from_teacher_id"),
+        Index("ix_lesson_shares_to_teacher", "to_teacher_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    lesson_id = Column(Integer, ForeignKey("lessons.id"), nullable=False)
+    from_teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
+    to_teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
+    note = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    lesson = relationship("Lesson")
+    from_teacher = relationship("Teacher", foreign_keys=[from_teacher_id], back_populates="sent_shares")
+    to_teacher = relationship("Teacher", foreign_keys=[to_teacher_id], back_populates="received_shares")

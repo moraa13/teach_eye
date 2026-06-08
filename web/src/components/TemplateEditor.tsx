@@ -8,7 +8,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { templateApi } from "../api";
+import { templateApi, bankApi } from "../api";
 import type { TaskTemplate, TemplateSlot, TemplatePreview, GenerateResult } from "../api";
 
 const DIFF_COLOR: Record<string, string> = {
@@ -208,6 +208,8 @@ export default function TemplateEditor({ template, lessonId, lessonTitle, onAdde
   const [generating, setGenerating]     = useState(false);
   const [result, setResult]             = useState<GenerateResult | null>(null);
   const [genError, setGenError]         = useState<string | null>(null);
+  const [publishing, setPublishing]     = useState(false);
+  const [published, setPublished]       = useState(false);
 
   // Debounced preview fetch
   useEffect(() => {
@@ -237,6 +239,20 @@ export default function TemplateEditor({ template, lessonId, lessonTitle, onAdde
       return next;
     });
     setResult(null);
+    setPublished(false);
+  }
+
+  async function handlePublishToLibrary() {
+    if (!result) return;
+    setPublishing(true);
+    try {
+      await bankApi.publishTask(result.task_id);
+      setPublished(true);
+    } catch {
+      // silent
+    } finally {
+      setPublishing(false);
+    }
   }
 
   async function handleGenerate() {
@@ -352,15 +368,30 @@ export default function TemplateEditor({ template, lessonId, lessonTitle, onAdde
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0 }}
-              className={`rounded-xl px-3 py-2.5 text-xs font-medium ${
+              className="space-y-2"
+            >
+              <div className={`rounded-xl px-3 py-2.5 text-xs font-medium ${
                 result.already_in_lesson
                   ? "bg-amber-50 text-amber-700 border border-amber-200"
                   : "bg-emerald-50 text-emerald-700 border border-emerald-200"
-              }`}
-            >
-              {result.already_in_lesson
-                ? "Это задание уже добавлено в урок"
-                : `Задание добавлено в урок${lessonTitle ? ` «${lessonTitle}»` : ""}!`}
+              }`}>
+                {result.already_in_lesson
+                  ? "Это задание уже добавлено в урок"
+                  : `Задание добавлено в урок${lessonTitle ? ` «${lessonTitle}»` : ""}!`}
+              </div>
+              {!published ? (
+                <button
+                  onClick={handlePublishToLibrary}
+                  disabled={publishing}
+                  className="w-full py-2 rounded-xl border border-brand-300 text-brand-600 text-xs font-medium hover:bg-brand-50 disabled:opacity-40 transition-colors"
+                >
+                  {publishing ? "Сохраняем…" : "📚 Сохранить в библиотеку"}
+                </button>
+              ) : (
+                <div className="rounded-xl px-3 py-2 text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 text-center">
+                  ✓ Добавлено в библиотеку
+                </div>
+              )}
             </motion.div>
           )}
         </AnimatePresence>

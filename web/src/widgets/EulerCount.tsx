@@ -25,7 +25,7 @@ function q3label(words: string[], k: string): string {
   return m[k] ?? k;
 }
 
-export default function EulerCount({ widget, lessonRunId, sceneId, onCorrect }: WidgetProps) {
+export default function EulerCount({ widget, lessonRunId, sceneId, onCorrect, onWrong }: WidgetProps) {
   const cfg = widget.config as unknown as Cfg;
   const k = cfg.known ?? {};
   const [val, setVal] = useState("");
@@ -35,6 +35,7 @@ export default function EulerCount({ widget, lessonRunId, sceneId, onCorrect }: 
     if (!val.trim()) return;
     const ok = await submit(val.trim());
     if (ok) setTimeout(() => onCorrect?.(), 800);
+    else onWrong?.();
   }
 
   const is3 = cfg.mode === "3";

@@ -1,92 +1,56 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import TeacherLayout from "../components/TeacherLayout";
-import TemplateEditor from "../components/TemplateEditor";
 import { runApi } from "../api";
-import type { GenerateResult, TaskTemplate, TemplateSlot } from "../api";
-import type { Lesson, LessonRun } from "../types";
+import type { BankTask, Lesson, LessonRun } from "../types";
 import { useLessonsStore } from "../stores/lessons";
 import { useBankStore } from "../stores/bank";
+import { useRosterStore } from "../stores/roster";
 
-// ── constants ─────────────────────────────────────────────────────────────────
+import LessonCard from "../components/library/LessonCard";
+import TaskCard from "../components/library/TaskCard";
+import LibrarySearch from "../components/library/LibrarySearch";
+import ChipFilter from "../components/library/ChipFilter";
+import DeleteConfirmModal from "../components/library/DeleteConfirmModal";
+import AuthorPickerModal from "../components/library/AuthorPickerModal";
 
-const ALL_CLASSES = [
-  "6Д","6Е","6З","6И","6Л",
-  "8А","8Б","8В","8Д","8Ч","8Ш","8Ю","8Я",
-  "9А","9Б","9В","9Д","9Ч","9Ш","9Ю","9Я",
-  "11Ч",
+// Classes list is loaded from the server via useRosterStore.
+
+const GRADE_BANDS = [
+  { label: "5", value: "5" },
+  { label: "6", value: "6" },
+  { label: "7", value: "7" },
+  { label: "8-9", value: "8-9" },
+  { label: "10-11", value: "10-11" },
 ];
 
-const DIFF_COLOR: Record<string, string> = {
-  easy:   "text-emerald-600 bg-emerald-50 border-emerald-200",
-  medium: "text-amber-600 bg-amber-50 border-amber-200",
-  hard:   "text-rose-600 bg-rose-50 border-rose-200",
-};
-const DIFF_LABEL: Record<string, string> = {
-  easy: "Лёгкое", medium: "Среднее", hard: "Сложное",
-};
+const OGE_NUMS = Array.from({ length: 10 }, (_, i) => ({
+  label: `№${i + 1}`,
+  value: String(i + 1),
+}));
 
-// ── types ─────────────────────────────────────────────────────────────────────
+const DIFF_OPTIONS = [
+  { label: "Лёгкое", value: "easy" },
+  { label: "Среднее", value: "medium" },
+  { label: "Сложное", value: "hard" },
+];
+
+const DIFF_CHIP_COLORS: Record<string, string> = {
+  easy: "bg-emerald-500 text-white",
+  medium: "bg-amber-500 text-white",
+  hard: "bg-rose-500 text-white",
+};
 
 type LaunchState =
   | { phase: "idle" }
   | { phase: "picking"; lesson: Lesson }
   | { phase: "live"; lesson: Lesson; run: LessonRun };
 
-// ── LessonCard ─────────────────────────────────────────────────────────────────
-
-function LessonCard({
-  lesson,
-  onLaunch,
-  onEdit,
-}: {
-  lesson: Lesson;
-  onLaunch: (l: Lesson) => void;
-  onEdit: (l: Lesson) => void;
-}) {
-  const sceneCount = lesson.scenes?.length ?? 0;
-  const widgetCount = lesson.scenes?.reduce((s, sc) => s + (sc.widgets?.length ?? 0), 0) ?? 0;
-  return (
-    <motion.div
-      layout
-      initial={{ opacity: 0, y: 12 }}
-      animate={{ opacity: 1, y: 0 }}
-      className="bg-white rounded-2xl border border-surface-200 shadow-card p-4 flex flex-col gap-3 hover:border-brand-300 transition-colors"
-    >
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <p className="font-semibold text-surface-900 text-sm leading-snug line-clamp-2">{lesson.title}</p>
-          {lesson.topic && <p className="text-xs text-surface-600 mt-0.5 truncate">{lesson.topic}</p>}
-        </div>
-        {lesson.grade_band && (
-          <span className="shrink-0 text-[11px] font-bold text-brand-600 bg-brand-50 rounded-lg px-2 py-0.5">
-            {lesson.grade_band} кл.
-          </span>
-        )}
-      </div>
-      <div className="flex items-center gap-3 text-[11px] text-surface-600">
-        <span>{sceneCount} сцен</span>
-        <span>·</span>
-        <span>{widgetCount} заданий</span>
-      </div>
-      <div className="flex gap-2 mt-auto">
-        <button
-          onClick={() => onLaunch(lesson)}
-          className="flex-1 py-2 rounded-xl bg-brand-500 text-white text-xs font-semibold hover:bg-brand-600 transition-colors"
-        >
-          ▶ Запустить
-        </button>
-        <button
-          onClick={() => onEdit(lesson)}
-          className="px-3 py-2 rounded-xl border border-surface-200 text-surface-700 text-xs font-medium hover:border-brand-400 hover:text-brand-600 transition-colors"
-        >
-          Изменить
-        </button>
-      </div>
-    </motion.div>
-  );
-}
+type DeleteTarget =
+  | { kind: "lesson"; item: Lesson }
+  | { kind: "task"; item: BankTask }
+  | null;
 
 function NewLessonCard({ onCreate }: { onCreate: () => void }) {
   return (
@@ -100,8 +64,6 @@ function NewLessonCard({ onCreate }: { onCreate: () => void }) {
   );
 }
 
-// ── LaunchOverlay ─────────────────────────────────────────────────────────────
-
 function LaunchOverlay({
   state,
   onCancel,
@@ -112,10 +74,13 @@ function LaunchOverlay({
   onLaunched: (run: LessonRun) => void;
 }) {
   const nav = useNavigate();
+  const { classes: allClasses, fetchClasses } = useRosterStore();
   const [className, setClassName] = useState("");
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => { fetchClasses(); }, [fetchClasses]);
 
   if (state.phase === "idle") return null;
 
@@ -166,7 +131,7 @@ function LaunchOverlay({
                 autoFocus
               >
                 <option value="">— выбери класс —</option>
-                {ALL_CLASSES.map((c) => <option key={c} value={c}>{c}</option>)}
+                {allClasses.map((c) => <option key={c} value={c}>{c}</option>)}
               </select>
             </div>
             {error && <p className="text-xs text-rose-600 bg-rose-50 rounded-lg px-3 py-2">{error}</p>}
@@ -201,85 +166,53 @@ function LaunchOverlay({
   );
 }
 
-// ── Template card ─────────────────────────────────────────────────────────────
-
-function TemplateCard({
-  template,
-  active,
-  onOpen,
-}: {
-  template: TaskTemplate;
-  active: boolean;
-  onOpen: () => void;
-}) {
-  return (
-    <motion.div
-      layout
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      onClick={onOpen}
-      className={`cursor-pointer rounded-2xl border p-4 transition-all ${
-        active
-          ? "border-brand-400 bg-brand-50/60 shadow-card-hover"
-          : "border-surface-200 bg-white hover:border-brand-300 hover:shadow-card"
-      }`}
-    >
-      <div className="flex items-start gap-2 mb-2">
-        <span className="text-[11px] font-black text-brand-600 bg-brand-100 rounded-lg px-2 py-1 shrink-0 leading-none">
-          №{template.oge_task_number}
-        </span>
-        <div className="min-w-0">
-          <p className="text-xs font-semibold text-surface-900 leading-snug">{template.title}</p>
-        </div>
-      </div>
-      <div className="flex items-center gap-2">
-        <span className={`text-[10px] border rounded px-1.5 py-0.5 ${DIFF_COLOR[template.difficulty] ?? ""}`}>
-          {DIFF_LABEL[template.difficulty] ?? template.difficulty}
-        </span>
-        <span className="text-[10px] text-surface-500">{template.slots.filter((s: TemplateSlot) => s.type !== "computed").length} слотов</span>
-      </div>
-      <button
-        onClick={(e) => { e.stopPropagation(); onOpen(); }}
-        className={`mt-3 w-full py-1.5 rounded-xl text-xs font-medium transition-colors ${
-          active
-            ? "bg-brand-500 text-white"
-            : "bg-brand-50 text-brand-600 hover:bg-brand-100"
-        }`}
-      >
-        {active ? "Открыто" : "Настроить"}
-      </button>
-    </motion.div>
-  );
-}
-
-// ── main page ─────────────────────────────────────────────────────────────────
-
 export default function TeacherLibrary() {
   const nav = useNavigate();
   const [tab, setTab] = useState<"lessons" | "tasks">("lessons");
 
-  // Lessons from store
-  const { lessons, lessonsLoading, fetchLessons, createLesson } = useLessonsStore();
-  // Templates from store
-  const { templates, templatesLoading, fetchTemplates } = useBankStore();
+  const {
+    lessons, lessonsLoading, fetchLessons, createLesson,
+    setLessonFilter, deleteLesson, assignAuthor, fetchAuthors,
+    authors, lessonFilters,
+  } = useLessonsStore();
 
-  // Local UI state
+  const {
+    tasks, tasksLoading, fetchTasks,
+    setFilters: setBankFilters, filters: bankFilters,
+  } = useBankStore();
+
   const [creating, setCreating] = useState(false);
   const [selectedLesson, setSelectedLesson] = useState<Lesson | null>(null);
-  const [activeTemplate, setActiveTemplate] = useState<(typeof templates)[number] | null>(null);
-
-  // Launch overlay
   const [launch, setLaunch] = useState<LaunchState>({ phase: "idle" });
 
-  // Fetch lessons on mount
-  useEffect(() => {
-    fetchLessons();
-  }, [fetchLessons]);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>(null);
+  const [deleting, setDeleting] = useState(false);
 
-  // Fetch templates when Tasks tab is opened
+  const [authorModal, setAuthorModal] = useState<{ open: boolean; lesson: Lesson | null }>({
+    open: false,
+    lesson: null,
+  });
+
   useEffect(() => {
-    if (tab === "tasks") fetchTemplates();
-  }, [tab, fetchTemplates]);
+    fetchLessons(true);
+    fetchAuthors();
+  }, [fetchLessons, fetchAuthors]);
+
+  useEffect(() => {
+    if (tab === "tasks") {
+      fetchTasks(true);
+    }
+  }, [tab, fetchTasks]);
+
+  const handleSearchLessons = useCallback(
+    (val: string) => setLessonFilter("q", val),
+    [setLessonFilter],
+  );
+
+  const handleSearchTasks = useCallback(
+    (val: string) => setBankFilters({ q: val }),
+    [setBankFilters],
+  );
 
   async function createEmptyLesson() {
     setCreating(true);
@@ -299,9 +232,26 @@ export default function TeacherLibrary() {
     setLaunch({ phase: "live", lesson: launch.lesson, run });
   }
 
-  function handleGenerated(result: GenerateResult) {
-    // Could show a toast or refresh lesson count — for now just log
-    console.log("[library] task generated:", result.task_id, "already_in_lesson:", result.already_in_lesson);
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      if (deleteTarget.kind === "lesson") {
+        await deleteLesson(deleteTarget.item.id);
+      } else {
+        const { deleteTask } = useBankStore.getState();
+        await deleteTask(deleteTarget.item.id);
+      }
+    } finally {
+      setDeleting(false);
+      setDeleteTarget(null);
+    }
+  }
+
+  function handleSaveAuthor(name: string) {
+    if (authorModal.lesson) {
+      assignAuthor(authorModal.lesson.id, name);
+    }
   }
 
   const actions = (
@@ -323,7 +273,6 @@ export default function TeacherLibrary() {
 
   return (
     <TeacherLayout title="Библиотека" actions={actions}>
-      {/* Tabs */}
       <div className="border-b border-surface-200 bg-white px-5 shrink-0">
         <div className="flex">
           {(["lessons", "tasks"] as const).map((t) => (
@@ -342,120 +291,156 @@ export default function TeacherLibrary() {
         </div>
       </div>
 
-      {/* Content */}
       <div className="flex-1 flex overflow-hidden">
-
-        {/* ── LESSONS TAB ── */}
         {tab === "lessons" && (
-          <div className="flex-1 overflow-auto p-5">
-            {lessonsLoading ? (
-              <div className="flex justify-center py-16">
-                <div className="w-7 h-7 border-2 border-brand-300 border-t-brand-500 rounded-full animate-spin" />
-              </div>
-            ) : (
-              <>
-                {lessons.length === 0 && (
-                  <div className="text-center py-20">
-                    <p className="text-4xl mb-3">📋</p>
-                    <p className="font-semibold text-surface-900 text-lg mb-1">Уроков пока нет</p>
-                    <button
-                      onClick={createEmptyLesson}
-                      disabled={creating}
-                      className="mt-3 px-4 py-2 rounded-xl bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600 disabled:opacity-50"
-                    >
-                      {creating ? "Создаём…" : "+ Создать урок"}
-                    </button>
-                  </div>
-                )}
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
-                  {lessons.map((lesson) => (
-                    <LessonCard
-                      key={lesson.id}
-                      lesson={lesson}
-                      onLaunch={(l) => setLaunch({ phase: "picking", lesson: l })}
-                      onEdit={(l) => nav(`/teacher/board?lesson=${l.id}`)}
-                    />
-                  ))}
-                  <NewLessonCard onCreate={createEmptyLesson} />
+          <div className="flex-1 overflow-auto">
+            <div className="px-5 pt-4 pb-2 space-y-3 border-b border-surface-100 bg-white">
+              <LibrarySearch
+                value={lessonFilters.q}
+                onChange={handleSearchLessons}
+                placeholder="Поиск по названию или теме..."
+              />
+              <div className="flex flex-wrap items-center gap-4">
+                <div>
+                  <p className="text-xs font-medium text-surface-600 mb-1">Класс</p>
+                  <ChipFilter
+                    options={GRADE_BANDS}
+                    value={lessonFilters.grade_band || null}
+                    onChange={(v) => setLessonFilter("grade_band", v ?? "")}
+                  />
                 </div>
-              </>
-            )}
+                <div>
+                  <p className="text-xs font-medium text-surface-600 mb-1">Учитель</p>
+                  <select
+                    value={lessonFilters.author}
+                    onChange={(e) => setLessonFilter("author", e.target.value)}
+                    className="text-xs border border-surface-200 rounded-lg px-2.5 py-1.5 bg-white focus:outline-none focus:border-brand-400 text-surface-900"
+                  >
+                    <option value="">Все</option>
+                    {authors.map((a) => (
+                      <option key={a} value={a}>{a}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-5">
+              {lessonsLoading ? (
+                <div className="flex justify-center py-16">
+                  <div className="w-7 h-7 border-2 border-brand-300 border-t-brand-500 rounded-full animate-spin" />
+                </div>
+              ) : (
+                <>
+                  {lessons.length === 0 && (
+                    <div className="text-center py-20">
+                      <p className="text-4xl mb-3">📋</p>
+                      <p className="font-semibold text-surface-900 text-lg mb-1">Уроков не найдено</p>
+                      <button
+                        onClick={createEmptyLesson}
+                        disabled={creating}
+                        className="mt-3 px-4 py-2 rounded-xl bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600 disabled:opacity-50"
+                      >
+                        {creating ? "Создаём…" : "+ Создать урок"}
+                      </button>
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
+                    {lessons.map((lesson) => (
+                      <LessonCard
+                        key={lesson.id}
+                        lesson={lesson}
+                        onLaunch={(l) => setLaunch({ phase: "picking", lesson: l })}
+                        onEdit={(l) => nav(`/teacher/board?lesson=${l.id}`)}
+                        onDelete={(l) => setDeleteTarget({ kind: "lesson", item: l })}
+                        onAssignAuthor={(l) => setAuthorModal({ open: true, lesson: l })}
+                      />
+                    ))}
+                    <NewLessonCard onCreate={createEmptyLesson} />
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         )}
 
-        {/* ── TASKS TAB ── */}
         {tab === "tasks" && (
-          <div className="flex-1 flex overflow-hidden">
-            {/* Left: template grid */}
-            <div className="flex-1 overflow-auto p-5">
+          <div className="flex-1 overflow-auto">
+            <div className="px-5 pt-4 pb-2 space-y-3 border-b border-surface-100 bg-white">
+              <LibrarySearch
+                value={bankFilters.q}
+                onChange={handleSearchTasks}
+                placeholder="Поиск заданий..."
+              />
+              <div className="flex flex-wrap items-center gap-4">
+                <div>
+                  <p className="text-xs font-medium text-surface-600 mb-1">Номер задания ОГЭ</p>
+                  <ChipFilter
+                    options={OGE_NUMS}
+                    value={bankFilters.oge_task_number != null ? String(bankFilters.oge_task_number) : null}
+                    onChange={(v) =>
+                      setBankFilters({ oge_task_number: v != null ? Number(v) : null })
+                    }
+                  />
+                </div>
+                <div>
+                  <p className="text-xs font-medium text-surface-600 mb-1">Сложность</p>
+                  <ChipFilter
+                    options={DIFF_OPTIONS}
+                    value={bankFilters.difficulty}
+                    onChange={(v) => setBankFilters({ difficulty: v })}
+                    colorMap={DIFF_CHIP_COLORS}
+                  />
+                </div>
+              </div>
 
-              {/* Lesson selector for "Add to lesson" */}
-              <div className="mb-4">
+              <div className="pb-2">
                 <label className="text-xs font-medium text-surface-700 mb-1.5 block">
                   Добавить задание в урок:
                 </label>
                 <select
                   value={selectedLesson?.id ?? ""}
                   onChange={(e) => {
-                    const l = lessons.find(x => String(x.id) === e.target.value) ?? null;
+                    const l = lessons.find((x) => String(x.id) === e.target.value) ?? null;
                     setSelectedLesson(l);
                   }}
                   className="text-sm border border-surface-200 rounded-xl px-3 py-2 bg-white focus:outline-none focus:border-brand-400 text-surface-900 w-full max-w-xs"
                 >
                   <option value="">— выбери урок —</option>
-                  {lessons.map((l) => <option key={l.id} value={l.id}>{l.title}</option>)}
+                  {lessons.map((l) => (
+                    <option key={l.id} value={l.id}>{l.title}</option>
+                  ))}
                 </select>
               </div>
+            </div>
 
-              {templatesLoading ? (
+            <div className="p-5">
+              {tasksLoading ? (
                 <div className="flex justify-center py-12">
                   <div className="w-7 h-7 border-2 border-brand-300 border-t-brand-500 rounded-full animate-spin" />
                 </div>
-              ) : templates.length === 0 ? (
+              ) : tasks.length === 0 ? (
                 <div className="text-center py-16">
                   <p className="text-4xl mb-3">🎯</p>
-                  <p className="font-semibold text-surface-900 mb-1">Шаблоны не загружены</p>
-                  <p className="text-sm text-surface-600">Запусти <code className="bg-surface-100 rounded px-1">python -m server.seed_templates</code></p>
+                  <p className="font-semibold text-surface-900 mb-1">Заданий не найдено</p>
+                  <p className="text-sm text-surface-600">Попробуйте изменить фильтры</p>
                 </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
-                  {templates.map((tpl) => (
-                    <TemplateCard
-                      key={tpl.id}
-                      template={tpl}
-                      active={activeTemplate?.id === tpl.id}
-                      onOpen={() => setActiveTemplate(activeTemplate?.id === tpl.id ? null : tpl)}
+                  {tasks.map((task) => (
+                    <TaskCard
+                      key={task.id}
+                      task={task}
+                      onDelete={(t) => setDeleteTarget({ kind: "task", item: t })}
                     />
                   ))}
                 </div>
               )}
             </div>
-
-            {/* Right: template editor panel */}
-            <AnimatePresence>
-              {activeTemplate && (
-                <motion.aside
-                  initial={{ x: "100%", opacity: 0 }}
-                  animate={{ x: 0, opacity: 1 }}
-                  exit={{ x: "100%", opacity: 0 }}
-                  transition={{ type: "spring", stiffness: 320, damping: 34 }}
-                  className="w-96 border-l border-surface-200 bg-white flex flex-col overflow-hidden shrink-0"
-                >
-                  <TemplateEditor
-                    template={activeTemplate}
-                    lessonId={selectedLesson?.id ?? null}
-                    lessonTitle={selectedLesson?.title}
-                    onAdded={handleGenerated}
-                    onClose={() => setActiveTemplate(null)}
-                  />
-                </motion.aside>
-              )}
-            </AnimatePresence>
           </div>
         )}
       </div>
 
-      {/* Launch overlay */}
       <AnimatePresence>
         {launch.phase !== "idle" && (
           <LaunchOverlay
@@ -465,6 +450,29 @@ export default function TeacherLibrary() {
           />
         )}
       </AnimatePresence>
+
+      <DeleteConfirmModal
+        open={deleteTarget !== null}
+        title={
+          deleteTarget?.kind === "lesson"
+            ? `Удалить урок «${deleteTarget.item.title}»?`
+            : deleteTarget?.kind === "task"
+            ? `Удалить задание «${deleteTarget.item.title}»?`
+            : ""
+        }
+        description="Это действие нельзя отменить."
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteTarget(null)}
+        loading={deleting}
+      />
+
+      <AuthorPickerModal
+        open={authorModal.open}
+        currentAuthor={authorModal.lesson?.author_name ?? ""}
+        authors={authors}
+        onSave={handleSaveAuthor}
+        onClose={() => setAuthorModal({ open: false, lesson: null })}
+      />
     </TeacherLayout>
   );
 }

@@ -2,24 +2,18 @@ import { create } from "zustand";
 import type { Node, Edge } from "reactflow";
 import type { BankTask } from "../types";
 
-export type SceneNodeData = {
-  kind: "scene";
-  label: string;
-  sceneIndex: number;
-  taskCount: number;
-};
+// Task nodes live inside per-scene blobs (scene = parent container, not a node).
+// order_in_scene controls display order within a scene's canvas.
+
+export type TaskLayout = "right" | "left" | "below" | "above" | "replace";
 
 export type TaskNodeData = {
   kind: "task";
   task: BankTask;
-  sceneId: string;
-  /** Where this task was pushed: board-only, selected students, or everyone. */
   target?: "board" | "selected" | "everyone";
+  order_in_scene?: number;
+  layout?: TaskLayout;
 };
-
-// ── Free-form annotation nodes (sticky notes, comments, text blocks) ──────────
-// `onChange` is injected transiently at render time so nodes can edit themselves;
-// it is stripped before the board is persisted (see TeacherBoard `serializeNode`).
 
 export type NoteNodeData = {
   kind: "note";
@@ -39,15 +33,23 @@ export type TextBlockNodeData = {
   kind: "text";
   text: string;
   variant: "heading" | "paragraph";
-  onChange?: (patch: Partial<Pick<TextBlockNodeData, "text" | "variant">>) => void;
+  reveal?: boolean;
+  reveal_delay_ms?: number;
+  onChange?: (patch: Partial<Pick<TextBlockNodeData, "text" | "variant" | "reveal" | "reveal_delay_ms">>) => void;
+};
+
+export type ImageNodeData = {
+  kind: "image";
+  url: string;
+  alt?: string;
 };
 
 export type BoardNodeData =
-  | SceneNodeData
   | TaskNodeData
   | NoteNodeData
   | CommentNodeData
-  | TextBlockNodeData;
+  | TextBlockNodeData
+  | ImageNodeData;
 
 type BoardStore = {
   nodes: Node<BoardNodeData>[];
@@ -57,6 +59,9 @@ type BoardStore = {
 
   activeLessonId: number | null;
   setActiveLessonId: (id: number | null) => void;
+
+  activeSceneIndex: number;
+  setActiveSceneIndex: (index: number) => void;
 
   bankFilter: { ogeNum: number | null; difficulty: string | null };
   setBankFilter: (f: Partial<BoardStore["bankFilter"]>) => void;
@@ -70,6 +75,9 @@ export const useBoardStore = create<BoardStore>((set) => ({
 
   activeLessonId: null,
   setActiveLessonId: (id) => set({ activeLessonId: id }),
+
+  activeSceneIndex: 0,
+  setActiveSceneIndex: (index) => set({ activeSceneIndex: index }),
 
   bankFilter: { ogeNum: null, difficulty: null },
   setBankFilter: (f) =>

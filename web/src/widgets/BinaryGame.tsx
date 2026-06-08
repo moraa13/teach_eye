@@ -15,7 +15,7 @@ type Cfg = {
  * Task 10 — "binary game". The student toggles power-of-two bits to assemble the target number.
  * The assembled binary string is the answer (graded server-side). Manipulation = answer.
  */
-export default function BinaryGame({ widget, lessonRunId, sceneId, onCorrect }: WidgetProps) {
+export default function BinaryGame({ widget, lessonRunId, sceneId, onCorrect, onWrong }: WidgetProps) {
   const cfg = widget.config as unknown as Cfg;
   const target = Number(cfg.target ?? 0);
   const bits = Math.max(Number(cfg.bits ?? 5), 1);
@@ -39,6 +39,7 @@ export default function BinaryGame({ widget, lessonRunId, sceneId, onCorrect }: 
   async function check() {
     const ok = await submit(formed.toString(2));
     if (ok) setTimeout(() => onCorrect?.(), 800);
+    else onWrong?.();
   }
 
   return (

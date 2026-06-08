@@ -13,7 +13,7 @@ type Cfg = {
 /**
  * Task 3 — logic. The student types the smallest/largest integer x that makes the expression true.
  */
-export default function LogicPick({ widget, lessonRunId, sceneId, onCorrect }: WidgetProps) {
+export default function LogicPick({ widget, lessonRunId, sceneId, onCorrect, onWrong }: WidgetProps) {
   const cfg = widget.config as unknown as Cfg;
   const [val, setVal] = useState("");
   const { state, phrase, submit, reset } = useGrade(cfg.task_id, {
@@ -25,6 +25,7 @@ export default function LogicPick({ widget, lessonRunId, sceneId, onCorrect }: W
     if (!val.trim()) return;
     const ok = await submit(val.trim());
     if (ok) setTimeout(() => onCorrect?.(), 800);
+    else onWrong?.();
   }
 
   return (

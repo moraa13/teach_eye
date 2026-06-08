@@ -46,7 +46,7 @@ export function opLabel(op: string): string {
  * Task 5 — formal executor. The student presses the two command buttons to transform the start
  * number into the target. The assembled value is the answer (graded server-side).
  */
-export default function ExecutorGame({ widget, lessonRunId, sceneId, onCorrect }: WidgetProps) {
+export default function ExecutorGame({ widget, lessonRunId, sceneId, onCorrect, onWrong }: WidgetProps) {
   const cfg = widget.config as unknown as Cfg;
   const start = Number(cfg.start ?? 0);
   const target = Number(cfg.target ?? 0);
@@ -81,6 +81,7 @@ export default function ExecutorGame({ widget, lessonRunId, sceneId, onCorrect }
   async function check() {
     const ok = await submit(String(value));
     if (ok) setTimeout(() => onCorrect?.(), 800);
+    else onWrong?.();
   }
 
   return (

@@ -16,7 +16,7 @@ type Cfg = {
  * Task 4 — road table. Shows the symmetric distance table; the student enters the shortest-path
  * length between source and target (computed server-side via Dijkstra).
  */
-export default function RoadTable({ widget, lessonRunId, sceneId, onCorrect }: WidgetProps) {
+export default function RoadTable({ widget, lessonRunId, sceneId, onCorrect, onWrong }: WidgetProps) {
   const cfg = widget.config as unknown as Cfg;
   const nodes = cfg.nodes ?? [];
   const matrix = cfg.matrix ?? [];
@@ -30,6 +30,7 @@ export default function RoadTable({ widget, lessonRunId, sceneId, onCorrect }: W
     if (!val.trim()) return;
     const ok = await submit(val.trim());
     if (ok) setTimeout(() => onCorrect?.(), 800);
+    else onWrong?.();
   }
 
   return (
