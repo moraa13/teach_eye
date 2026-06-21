@@ -1766,11 +1766,18 @@ def render_stem(template_json: dict, resolved: dict) -> str:
 
 
 def compute_answer(template_json: dict, resolved: dict) -> str:
-    """Returns the canonical answer string for the resolved slot values."""
+    """Returns the canonical answer string for the resolved slot values.
+
+    Fallback: placeholder templates (no registered resolver) carry an
+    `expected_answer` slot the teacher fills in manually; use that as canonical.
+    """
     family = template_json.get("task_family", "")
     computer = _ANSWER_COMPUTERS.get(family)
     if computer:
         return computer(resolved)
+    manual = resolved.get("expected_answer")
+    if manual is not None and str(manual).strip():
+        return str(manual).strip()
     return ""
 
 

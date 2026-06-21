@@ -22,6 +22,7 @@ class CanonicalTaskDraft:
 
     title: str | None = None
     oge_task_number: int | None = None
+    exam_task_number: int | None = None
     exam_track: str = "OGE"
     task_family: str | None = None
     difficulty: str | None = None
@@ -44,6 +45,7 @@ class CanonicalTaskDraft:
         return {
             "title": self.title,
             "oge_task_number": self.oge_task_number,
+            "exam_task_number": self.exam_task_number,
             "exam_track": self.exam_track,
             "task_family": self.task_family,
             "difficulty": self.difficulty,

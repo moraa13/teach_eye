@@ -716,6 +716,62 @@ EGE_TEMPLATES = [
 ]
 
 
+# ── EGE placeholder templates ─────────────────────────────────────────────────
+# Skeletons for the 18 task numbers that don't have a real resolver yet (2, 3, 5,
+# 6, 10, 12, 15, 16, 18–27). Each one gives the teacher a manual-entry path
+# (stem_override + expected_answer) so all 27 KEGE numbers appear in the
+# constructor today. Real parametric resolvers replace these per the rollout in
+# docs/EGE_CONSTRUCTOR_PLAN.md. `template_engine.resolve_template` has a
+# fallback path that handles `expected_answer`-style slot sets without a
+# registered family resolver.
+_EGE_PLACEHOLDER_SPECS: list[tuple[int, str, str]] = [
+    (2,  "ege-truth-table",      "Таблицы истинности логических функций"),
+    (3,  "ege-db-multi",         "Реляционные базы данных"),
+    (5,  "ege-cond-executor",    "Анализ алгоритма для исполнителя"),
+    (6,  "ege-turtle",           "Алгоритм для исполнителя «Черепашка»"),
+    (10, "ege-text-search",      "Поиск информации в тексте"),
+    (12, "ege-editor-executor",  "Исполнитель «Редактор»"),
+    (15, "ege-logic-segments",   "Системы логических уравнений (отрезки)"),
+    (16, "ege-recursion",        "Рекурсивные алгоритмы"),
+    (18, "ege-grid-dp",          "Динамическое программирование на сетке"),
+    (19, "ege-game-theory",      "Теория игр: выигрышная стратегия"),
+    (20, "ege-game-theory",      "Теория игр: анализ ходов"),
+    (21, "ege-game-theory",      "Теория игр: выигрыш за 1–2 хода"),
+    (22, "ege-multivar-trace",   "Многошаговая трассировка алгоритма"),
+    (23, "ege-count-programs",   "Количество программ исполнителя"),
+    (24, "ege-string-search",    "Обработка строки из файла"),
+    (25, "ege-divisors-search",  "Поиск делителей натуральных чисел"),
+    (26, "ege-file-sort",        "Сортировка и выбор из файла"),
+    (27, "ege-two-file-param",   "Параметризованный перебор по двум файлам"),
+]
+
+
+def _placeholder_template(num: int, family: str, title: str) -> dict:
+    """Skeleton EGE template — manual stem + answer entry until a real resolver lands."""
+    return {
+        "exam_task_number": num,
+        "task_family": family,
+        "topic_slug": None,
+        "title": f"ЕГЭ №{num} — {title}",
+        "difficulty": "medium",
+        "stem_template": (
+            "{stem_override}\n\n"
+            f"_(Параметрический шаблон в разработке. Эталонные задачи: библиотека → ЕГЭ → №{num}.)_"
+        ),
+        "question": "Запишите ответ согласно условию задания.",
+        "answer_format": "строка",
+        "answer_verify": {"verify_kind": "exact", "verify_meta": {"casefold": True}},
+        "variant": "placeholder",
+        "slots": [
+            {"id": "stem_override", "label": "Текст задания", "type": "text", "default": ""},
+            {"id": "expected_answer", "label": "Правильный ответ", "type": "text", "default": ""},
+        ],
+    }
+
+
+EGE_TEMPLATES.extend(_placeholder_template(n, f, t) for n, f, t in _EGE_PLACEHOLDER_SPECS)
+
+
 def _get_topic_id(db, slug: str | None) -> int | None:
     if not slug:
         return None
@@ -733,11 +789,13 @@ def _upsert_template(
 ) -> None:
     """Generic upsert for OGE and EGE templates — same shape, different track + number field."""
     family = tpl["task_family"]
-    # Match by (track_id, family) so OGE №13 (if any) and EGE №13 don't collide.
+    # Match by (track_id, exam_task_number) — natural per-track identity. Two templates may share
+    # a `task_family` (e.g. EGE №19/20/21 all use `ege-game-theory` while waiting for resolvers),
+    # so widget_type alone can't disambiguate.
     track_id = _get_track_id(db, track_slug)
     existing = (
         db.query(TaskTemplate)
-        .filter(TaskTemplate.widget_type == family, TaskTemplate.track_id == track_id)
+        .filter(TaskTemplate.track_id == track_id, TaskTemplate.exam_task_number == exam_num)
         .first()
     )
     tj = {
@@ -751,12 +809,15 @@ def _upsert_template(
         "answer_verify": tpl.get("answer_verify", {"verify_kind": "exact", "verify_meta": {}}),
         "slots": tpl["slots"],
     }
+    if tpl.get("variant"):
+        tj["variant"] = tpl["variant"]
     payload = json.dumps(tj, ensure_ascii=False)
     if existing:
         existing.template_json = payload
         existing.status = "published"
         existing.track_id = track_id
         existing.exam_task_number = exam_num
+        existing.widget_type = family
         if track_slug == "oge":
             existing.oge_task_number = exam_num
     else:

@@ -12,12 +12,11 @@ import re
 from typing import Any
 
 from server.lesson_mode import dump_json, load_json
-from server.models import Task, TaskDraft, TaskTopic, TaskTopicLink
+from server.models import ExamTrack, Task, TaskDraft, TaskTopic, TaskTopicLink
 
 from .base import CanonicalTaskDraft, IngestionAdapter
 
-# Mirrors server.ai_engine.OGE_AGENT_SPEC_VERSION; duplicated to keep this module free of the heavy
-# Gemini import. Keep in sync if the spec version bumps.
+# Spec version for task structure. Kept as a constant for compatibility.
 SPEC_VERSION = "oge_agent_spec_v1"
 
 
@@ -95,12 +94,18 @@ def commit_draft(draft_row: TaskDraft, db, overrides: dict[str, Any] | None = No
     if overrides:
         data.update({k: v for k, v in overrides.items() if v is not None})
 
+    exam_num = data.get("exam_task_number") or data.get("oge_task_number")
+    track_slug = str(data.get("exam_track") or "OGE").strip().lower()
+    track_row = db.query(ExamTrack).filter(ExamTrack.slug == track_slug).first()
+    track_id = track_row.id if track_row else None
     task = Task(
         title=(data.get("title") or f"task-{draft_row.id}"),
         task_type=data.get("task_family"),
         task_source=draft_row.source_kind,
         source_external_id=data.get("source_external_id"),
-        oge_task_number=data.get("oge_task_number"),
+        track_id=track_id,
+        oge_task_number=exam_num,
+        exam_task_number=exam_num,
         difficulty=data.get("difficulty"),
         answer_format=data.get("answer_format"),
         canonical_answer=data.get("canonical_answer"),
