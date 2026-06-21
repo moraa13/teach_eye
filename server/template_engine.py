@@ -16,6 +16,15 @@ import json
 import random
 from typing import Any
 
+from server.trace_pairs import (
+    PAIR_SETS,
+    CONDITIONS,
+    generate_pairs,
+    generate_pairs_for_condition,
+    get_all_combinations,
+    pairs_to_trace_json,
+)
+
 # ---------------------------------------------------------------------------
 # Word banks for task-1 (text-volume) category slot
 # ---------------------------------------------------------------------------
@@ -240,6 +249,39 @@ GRAPH_PRESETS: list[dict[str, Any]] = [
         "edges": [["А","Б",4],["А","В",2],["Б","Г",1],["В","Г",3],["В","Д",5],["Г","Е",3],["Д","Е",1]],
         "source": "А", "target": "Е",
         "answer": "8",
+    },
+    # ── Города России (малые веса) ────────────────────────────────────────────
+    {
+        "label": "Центр: Москва — Калуга",
+        "stem_extra": "По таблице дорог между городами Москва, Тула, Рязань, Калуга найди кратчайший путь из Москвы в Калугу.",
+        "nodes": ["Москва", "Тула", "Рязань", "Калуга"],
+        "edges": [["Москва","Тула",1],["Москва","Рязань",3],["Тула","Рязань",2],["Тула","Калуга",4],["Рязань","Калуга",2]],
+        "source": "Москва", "target": "Калуга",
+        "answer": "5",
+    },
+    {
+        "label": "Северо-Запад: Питер — Тверь",
+        "stem_extra": "По таблице дорог между городами Питер, Псков, Новгород, Тверь, Выборг найди кратчайший путь из Питера в Тверь.",
+        "nodes": ["Питер", "Псков", "Новгород", "Тверь", "Выборг"],
+        "edges": [["Питер","Выборг",2],["Питер","Новгород",4],["Выборг","Псков",3],["Новгород","Псков",1],["Новгород","Тверь",5],["Псков","Тверь",2]],
+        "source": "Питер", "target": "Тверь",
+        "answer": "7",
+    },
+    {
+        "label": "Юг: Ростов — Волгоград",
+        "stem_extra": "По таблице дорог между городами Ростов, Волгоград, Краснодар, Ставрополь, Астрахань найди кратчайший путь из Ростова в Волгоград.",
+        "nodes": ["Ростов", "Волгоград", "Краснодар", "Ставрополь", "Астрахань"],
+        "edges": [["Ростов","Краснодар",2],["Ростов","Ставрополь",5],["Краснодар","Ставрополь",3],["Ставрополь","Астрахань",4],["Астрахань","Волгоград",2],["Краснодар","Волгоград",7]],
+        "source": "Ростов", "target": "Волгоград",
+        "answer": "8",
+    },
+    {
+        "label": "Урал: Екатеринбург — Челябинск",
+        "stem_extra": "По таблице дорог между городами Екатеринбург, Пермь, Уфа, Челябинск, Тюмень найди кратчайший путь из Екатеринбурга в Челябинск.",
+        "nodes": ["Екатеринбург", "Пермь", "Уфа", "Челябинск", "Тюмень"],
+        "edges": [["Екатеринбург","Пермь",4],["Екатеринбург","Тюмень",6],["Пермь","Уфа",3],["Уфа","Челябинск",2],["Тюмень","Уфа",5],["Тюмень","Челябинск",7]],
+        "source": "Екатеринбург", "target": "Челябинск",
+        "answer": "9",
     },
 ]
 
@@ -898,8 +940,56 @@ def _terms_python(terms: list, joins: list) -> str:
 
 
 def _resolve_trace(slots: dict) -> dict:
-    """Task 6 — two modes: count YES over (s,t) pairs, or find the threshold A giving exactly N YES."""
+    """Task 6 — modes: count YES over (s,t) pairs, find threshold A, count NO, or generate pairs."""
     tj = _loadj(slots.get("trace_json"), None) or _loadj(slots.get("cond_json"), None)
+    
+    # Режим автоматической генерации пар
+    if tj and tj.get("mode") == "generate":
+        condition_id = tj.get("condition_id", "s_or_t_greater")
+        pair_set_id = tj.get("pair_set_id")
+        count = int(tj.get("count", 9) or 9)
+        target_yes = tj.get("target_yes")
+        if target_yes is not None:
+            target_yes = int(target_yes)
+        seed = tj.get("seed")
+        if seed is not None:
+            seed = int(seed)
+        
+        result = generate_pairs_for_condition(
+            condition_id=condition_id,
+            pair_set_id=pair_set_id,
+            count=count,
+            target_yes=target_yes,
+            seed=seed,
+        )
+        
+        pairs = result["pairs"]
+        disp = "; ".join(f"({s}, {t})" for s, t in pairs)
+        condition = result["condition"]
+        terms = condition["terms"]
+        joins = condition["joins"]
+        cond_text = _terms_text(terms, joins, "s")
+        
+        task_text = (
+            f"Программа печатает «ДА», если {cond_text}.\n"
+            f"Пары (s, t): {disp}\n"
+            f"Для скольких пар напечатается «ДА»?"
+        )
+        
+        return {
+            **slots,
+            "_answer": result["answer"],
+            "_mode": "count",
+            "_pairs": pairs,
+            "condition_text": cond_text,
+            "python_cond": _terms_python(terms, joins),
+            "pairs_display": disp,
+            "task_text": task_text,
+            "_generated": True,
+            "_pair_set_id": pair_set_id,
+            "_condition_id": condition_id,
+        }
+    
     # cond_json (legacy) has no "mode"; treat it as count.
     if tj and (tj.get("terms") or tj.get("mode")):
         pairs = _parse_pairs(tj.get("pairs") if "pairs" in tj else slots.get("pairs"))
@@ -921,6 +1011,19 @@ def _resolve_trace(slots: dict) -> dict:
                 f"При каком {want_word} целом A ровно {tc} пар(ы) напечатают «ДА»?"
             )
             return {**slots, "_answer": ans, "_mode": "find", "python_cond": f"{var} {op} A",
+                    "pairs_display": disp, "task_text": task_text}
+
+        if tj.get("mode") == "count_no":
+            terms, joins = tj.get("terms", []), tj.get("joins", [])
+            cnt_no = sum(1 for (s, t) in pairs if not _eval_terms(terms, joins, {"s": s, "t": t}))
+            cond_text = _terms_text(terms, joins, "s")
+            task_text = (
+                f"Программа печатает «ДА», если {cond_text}.\n"
+                f"Пары (s, t): {disp}\n"
+                f"Для скольких пар напечатается «НЕТ»?"
+            )
+            return {**slots, "_answer": str(cnt_no), "_mode": "count_no", "_pairs": pairs,
+                    "condition_text": cond_text, "python_cond": _terms_python(terms, joins),
                     "pairs_display": disp, "task_text": task_text}
 
         terms, joins = tj.get("terms", []), tj.get("joins", [])
@@ -1042,6 +1145,514 @@ def _answer_paths(resolved: dict) -> str:
     return resolved.get("_answer", "0")
 
 
+# ── EGE №13: Networks, masks, broadcast ──────────────────────────────────────
+
+def _ipv4_to_int(s: str) -> int:
+    """Parses 'a.b.c.d' → 32-bit unsigned int. Returns 0 if the string is malformed."""
+    parts = (s or "").strip().split(".")
+    if len(parts) != 4:
+        return 0
+    try:
+        octets = [int(p) for p in parts]
+    except ValueError:
+        return 0
+    if any(o < 0 or o > 255 for o in octets):
+        return 0
+    return (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+
+
+def _int_to_ipv4(n: int) -> str:
+    n &= 0xFFFFFFFF
+    return f"{(n >> 24) & 0xFF}.{(n >> 16) & 0xFF}.{(n >> 8) & 0xFF}.{n & 0xFF}"
+
+
+def _is_valid_mask(mask_int: int) -> bool:
+    """A valid IPv4 netmask is contiguous 1s followed by contiguous 0s."""
+    if mask_int == 0:
+        return True
+    inverted = (~mask_int) & 0xFFFFFFFF
+    # inverted + 1 must be a power of two (i.e. the trailing-zero run is contiguous).
+    return (inverted & (inverted + 1)) == 0
+
+
+def _format_ip_answer(value_int: int, fmt: str, mask_int: int) -> str:
+    """Formats an int IP per the answer_format enum: без_разделителей / сумма_октетов / точки / число / битов_в_маске."""
+    octets = [
+        (value_int >> 24) & 0xFF, (value_int >> 16) & 0xFF,
+        (value_int >> 8) & 0xFF, value_int & 0xFF,
+    ]
+    if fmt == "без_разделителей":
+        return "".join(str(o) for o in octets)
+    if fmt == "сумма_октетов":
+        return str(sum(octets))
+    if fmt == "точки":
+        return _int_to_ipv4(value_int)
+    if fmt == "битов_в_маске":
+        return str(bin(mask_int).count("1"))
+    # "число" or any unknown format → raw integer (used for counts, node numbers).
+    return str(value_int)
+
+
+_NETWORK_QUESTION_LABELS = {
+    "наибольший_ip":     "наибольший IP-адрес, который может быть назначен компьютеру",
+    "наименьший_ip":     "наименьший IP-адрес, который может быть назначен компьютеру",
+    "адрес_сети":        "адрес сети",
+    "broadcast":         "широковещательный адрес сети",
+    "число_узлов":       "количество узлов, которым можно назначить адреса",
+    "номер_узла":        "номер узла в сети (значение узловой части IP)",
+}
+_NETWORK_FORMAT_LABELS = {
+    "без_разделителей": "найденный IP-адрес без разделителей",
+    "сумма_октетов":    "сумму числовых значений октетов найденного IP-адреса",
+    "точки":            "найденный IP-адрес",
+    "число":            "найденное число",
+    "битов_в_маске":    "число единиц в маске",
+}
+
+# Fixed example IP used in the literal "Например, если бы найденный адрес был равен …"
+# tail of the stem. Chosen to match the kompege canon so generated variants look familiar.
+_NETWORK_EXAMPLE_IP = "111.22.3.44"
+
+
+def _resolve_ege_network_mask(slots: dict) -> dict:
+    """Computes the answer + the resolved labels for an EGE-13 (network mask) variant.
+
+    All branches share the same IPv4 arithmetic — the per-variant slot is `question_kind`
+    (what to find) × `answer_format` (how to write it). Both are enums, picked by the teacher.
+    """
+    node_ip = (slots.get("node_ip") or "").strip()
+    mask = (slots.get("mask") or "").strip()
+    question_kind = slots.get("question_kind") or "наибольший_ip"
+    answer_format = slots.get("answer_format") or "без_разделителей"
+
+    ip_int = _ipv4_to_int(node_ip)
+    mask_int = _ipv4_to_int(mask)
+    mask_valid = _is_valid_mask(mask_int)
+
+    network   = ip_int & mask_int
+    broadcast = network | ((~mask_int) & 0xFFFFFFFF)
+    # Number of host-assignable IPs excludes network + broadcast addresses.
+    n_hosts   = max(0, broadcast - network - 1)
+    largest_host  = broadcast - 1 if broadcast > network + 1 else broadcast
+    smallest_host = network + 1 if broadcast > network + 1 else network
+    host_part = ip_int & ((~mask_int) & 0xFFFFFFFF)
+
+    # Pick the underlying int value the question asks for. The integer-vs-IP split
+    # is decided by `is_ip_answer`: IP-valued answers get IP-formatting; counts get raw.
+    is_ip_answer = question_kind in {"наибольший_ip", "наименьший_ip", "адрес_сети", "broadcast"}
+    if question_kind == "наибольший_ip":
+        raw = largest_host
+    elif question_kind == "наименьший_ip":
+        raw = smallest_host
+    elif question_kind == "адрес_сети":
+        raw = network
+    elif question_kind == "broadcast":
+        raw = broadcast
+    elif question_kind == "число_узлов":
+        raw = n_hosts
+    elif question_kind == "номер_узла":
+        raw = host_part
+    else:
+        raw = largest_host
+
+    answer = _format_ip_answer(raw, answer_format, mask_int) if is_ip_answer else _format_ip_answer(raw, "число", mask_int)
+    # The "Например, если бы найденный адрес был равен 111.22.3.44 …" tail is fixed text,
+    # but the example_answer must follow the SAME answer_format so it's a faithful hint.
+    example_int = _ipv4_to_int(_NETWORK_EXAMPLE_IP)
+    example_answer = _format_ip_answer(example_int, answer_format, mask_int) if is_ip_answer else _format_ip_answer(0, "число", mask_int)
+
+    return {
+        **slots,
+        "node_ip":            node_ip,
+        "mask":               mask,
+        "question_kind":      question_kind,
+        "answer_format":      answer_format,
+        "question_text":      _NETWORK_QUESTION_LABELS.get(question_kind, ""),
+        "answer_format_text": _NETWORK_FORMAT_LABELS.get(answer_format, ""),
+        "example_ip":         _NETWORK_EXAMPLE_IP,
+        "example_answer":     str(example_answer),
+        "_mask_valid":        mask_valid,
+        "_answer":            str(answer),
+    }
+
+
+def _answer_ege_network_mask(resolved: dict) -> str:
+    return resolved.get("_answer", "")
+
+
+# ── EGE №1: Information model — shortest/count paths on a graph ──────────────
+
+def _resolve_ege_graph_shortest(slots: dict) -> dict:
+    """Reuses the OGE-4 graph_builder. Question kind picks length vs count of paths."""
+    cfg = _loadj(slots.get("graph_json"), None)
+    qkind = slots.get("question_kind") or "shortest_length"
+    if not (cfg and cfg.get("nodes")):
+        return {**slots, "_answer": ""}
+    nodes = cfg["nodes"]
+    edges = cfg.get("edges", [])
+    source = cfg.get("source") or nodes[0]
+    target = cfg.get("target") or nodes[-1]
+    if qkind == "count_shortest":
+        # Modified Dijkstra that also counts how many minimal-cost paths reach each node.
+        import heapq
+        adj: dict = {n: [] for n in nodes}
+        for e in edges:
+            if len(e) < 3:
+                continue
+            u, v, w = str(e[0]), str(e[1]), int(e[2])
+            adj.setdefault(u, []).append((v, w))
+            adj.setdefault(v, []).append((u, w))
+        dist = {n: float("inf") for n in adj}
+        ways = {n: 0 for n in adj}
+        dist[source] = 0
+        ways[source] = 1
+        pq = [(0, source)]
+        while pq:
+            d, u = heapq.heappop(pq)
+            if d > dist[u]:
+                continue
+            for v, w in adj.get(u, []):
+                nd = d + w
+                if nd < dist[v]:
+                    dist[v] = nd
+                    ways[v] = ways[u]
+                    heapq.heappush(pq, (nd, v))
+                elif nd == dist[v]:
+                    ways[v] += ways[u]
+        return {**slots, "_answer": str(ways.get(target, 0))}
+    # default: shortest path length
+    d = _dijkstra(nodes, edges, source, target)
+    return {**slots, "_answer": "" if d is None else str(d)}
+
+
+def _answer_ege_graph_shortest(resolved: dict) -> str:
+    return resolved.get("_answer", "")
+
+
+# ── EGE №4: Fano — find min/max length of the unknown code ───────────────────
+
+def _is_prefix_free_set(codes: list[str]) -> bool:
+    """True iff no entry is a prefix of another. Empty codes are treated as invalid."""
+    if any(not c for c in codes):
+        return False
+    for i, a in enumerate(codes):
+        for j, b in enumerate(codes):
+            if i != j and b.startswith(a):
+                return False
+    return True
+
+
+def _resolve_ege_fano_unknown(slots: dict) -> dict:
+    """Slots: known codes (dict letter→code), unknown_letter, want (min|max), alphabet_bits.
+
+    Iterates candidate lengths L = 1..max_len; for each L generates all bit strings and checks
+    whether {known ∪ {unknown_letter: cand}} stays prefix-free. Returns the min or max L that
+    admits at least one such candidate.
+    """
+    codes = _parse_codes(slots.get("known_codes") or slots.get("codes"))
+    unknown = (slots.get("unknown_letter") or "").strip().upper()
+    want = (slots.get("want") or "min").lower()
+    max_len = int(slots.get("max_len") or 10)
+    alphabet = (slots.get("alphabet_bits") or "0,1").strip()
+    chars = [c.strip() for c in alphabet.split(",") if c.strip()] or ["0", "1"]
+
+    if not codes or not unknown:
+        return {**slots, "_answer": ""}
+
+    known_vals = [v for k, v in codes.items() if k != unknown]
+
+    feasible: list[int] = []
+    for L in range(1, max_len + 1):
+        from itertools import product
+        for combo in product(chars, repeat=L):
+            cand = "".join(combo)
+            if _is_prefix_free_set([*known_vals, cand]):
+                feasible.append(L)
+                break
+    if not feasible:
+        return {**slots, "_answer": ""}
+    answer = min(feasible) if want == "min" else max(feasible)
+    return {**slots, "_answer": str(answer)}
+
+
+def _answer_ege_fano_unknown(resolved: dict) -> str:
+    return resolved.get("_answer", "")
+
+
+# ── EGE №7: Encoding volume (raster / audio) ─────────────────────────────────
+
+_VOLUME_UNIT_BYTES = {"бит": 1/8, "байт": 1, "Кбайт": 1024, "Мбайт": 1024**2, "Гбайт": 1024**3}
+
+
+def _bits_per_pixel(palette: int) -> int:
+    """Minimum bits to encode a palette of `palette` distinct colours."""
+    import math
+    if palette <= 1:
+        return 1
+    return max(1, math.ceil(math.log2(palette)))
+
+
+def _resolve_ege_encoding_volume(slots: dict) -> dict:
+    """Slots: subtype (raster|audio), dimensions, palette/bit_depth, count, question_kind, unit_out.
+
+    Computes old_size, new_size, traffic_saved per the requested unit; returns the question's
+    pick. `round_mode` ("floor"/"ceil"/"exact") controls how the float gets printed.
+    """
+    import math
+    subtype = slots.get("subtype") or "raster"
+    qkind = slots.get("question_kind") or "traffic_saved"
+    unit_out = slots.get("unit_out") or "Кбайт"
+    round_mode = slots.get("round_mode") or "floor"
+    try:
+        count = int(slots.get("count") or 1)
+    except (ValueError, TypeError):
+        count = 1
+
+    def _bits_raster(w: str, h: str, palette: str, bits: str) -> int:
+        try:
+            w_i, h_i = int(w), int(h)
+        except (ValueError, TypeError):
+            return 0
+        # If explicit bits/pixel is given, prefer it; else infer from palette size.
+        bits_i = _ni(bits)
+        if bits_i is None:
+            pal_i = _ni(palette) or 2
+            bits_i = _bits_per_pixel(pal_i)
+        return w_i * h_i * bits_i
+
+    def _bits_audio(rate: str, depth: str, channels: str, duration: str) -> int:
+        try:
+            r, d, c, t = int(rate), int(depth), int(channels), int(duration)
+        except (ValueError, TypeError):
+            return 0
+        return r * d * c * t
+
+    if subtype == "audio":
+        bits_old = _bits_audio(
+            slots.get("sample_rate_old"), slots.get("bit_depth_old"),
+            slots.get("channels_old", "1"), slots.get("duration"),
+        )
+        bits_new = _bits_audio(
+            slots.get("sample_rate_new"), slots.get("bit_depth_new"),
+            slots.get("channels_new", "1"), slots.get("duration"),
+        )
+    else:  # raster
+        bits_old = _bits_raster(
+            slots.get("w_old"), slots.get("h_old"),
+            slots.get("palette_old"), slots.get("bit_depth_old"),
+        )
+        bits_new = _bits_raster(
+            slots.get("w_new"), slots.get("h_new"),
+            slots.get("palette_new"), slots.get("bit_depth_new"),
+        )
+
+    bytes_old = bits_old / 8
+    bytes_new = bits_new / 8
+    saved = (bytes_old - bytes_new) * count
+    if qkind == "old_size":
+        result_bytes = bytes_old * count
+    elif qkind == "new_size":
+        result_bytes = bytes_new * count
+    else:
+        result_bytes = saved
+
+    divisor = _VOLUME_UNIT_BYTES.get(unit_out, 1)
+    value = result_bytes / divisor
+    if round_mode == "ceil":
+        out = math.ceil(value)
+    elif round_mode == "exact":
+        out = value
+    else:  # floor / "целая часть"
+        out = math.floor(value)
+    return {**slots, "_answer": str(out)}
+
+
+def _answer_ege_encoding_volume(resolved: dict) -> str:
+    return resolved.get("_answer", "")
+
+
+# ── EGE №8: Words in lexicographic order ─────────────────────────────────────
+
+def _resolve_ege_word_list(slots: dict) -> dict:
+    """Slots: source_word, word_length, find_kind (position_of|nth|count_starts_with), n_param.
+
+    `source_word` doubles as both "the word to look up" and "where the alphabet comes from"
+    (matches the teacher UX: type МОСТ → alphabet = {М,О,С,Т}). For MVP the only operation is
+    `position_of`: 1-based rank of `source_word` in the lex-sorted list of K-letter words
+    over its alphabet. `count_starts_with` returns the count of words whose first letter
+    matches `n_param`.
+    """
+    word = (slots.get("source_word") or "").strip().upper()
+    if not word:
+        return {**slots, "_answer": ""}
+    alphabet = sorted(set(word))
+    L = _ni(slots.get("word_length")) or len(word)
+    find_kind = slots.get("find_kind") or "position_of"
+    base = len(alphabet)
+    idx = {c: i for i, c in enumerate(alphabet)}
+
+    if find_kind == "count_total":
+        return {**slots, "_answer": str(base ** L)}
+    if find_kind == "count_starts_with":
+        prefix = (slots.get("n_param") or "").strip().upper()
+        if not prefix:
+            return {**slots, "_answer": "0"}
+        if any(c not in idx for c in prefix):
+            return {**slots, "_answer": "0"}
+        remaining = max(0, L - len(prefix))
+        return {**slots, "_answer": str(base ** remaining)}
+    # position_of (default): 1-based rank of `word` (padded/truncated to L)
+    target = word[:L].ljust(L, alphabet[0])
+    if any(c not in idx for c in target):
+        return {**slots, "_answer": ""}
+    rank = 0
+    for c in target:
+        rank = rank * base + idx[c]
+    return {**slots, "_answer": str(rank + 1)}
+
+
+def _answer_ege_word_list(resolved: dict) -> str:
+    return resolved.get("_answer", "")
+
+
+# ── EGE №9: xlsx rows — stub until xlsx generation lands ─────────────────────
+
+def _resolve_ege_xlsx_rows(slots: dict) -> dict:
+    """Stub: the real answer is computed from the generated xlsx (Phase 2 — GeneratePanel +
+    xlsx skill). Until then the teacher fills `expected_answer` by hand from the source file
+    they uploaded. The slot is shown to the student as a numeric short-answer field."""
+    expected = (slots.get("expected_answer") or "").strip()
+    return {**slots, "_answer": expected}
+
+
+def _answer_ege_xlsx_rows(resolved: dict) -> str:
+    return resolved.get("_answer", "")
+
+
+# ── EGE №11: Bit encoding (alphabet × records × memory limit) ───────────────
+
+def _resolve_ege_bit_encoding(slots: dict) -> dict:
+    """Slots: alphabet_size, record_count, total_memory_value, total_memory_unit, find_kind.
+
+    Standard formula chain: bits/symbol = ceil(log2(alphabet)); bits/record = L * bits/symbol;
+    bytes/record = ceil(bits/8); total = records * bytes/record. We invert one variable per
+    `find_kind`.
+    """
+    import math
+    A = _ni(slots.get("alphabet_size")) or 0
+    records = _ni(slots.get("record_count")) or 0
+    mem_val = _ni(slots.get("total_memory_value")) or 0
+    mem_unit = slots.get("total_memory_unit") or "Мбайт"
+    find_kind = slots.get("find_kind") or "min_serial_length"
+    mem_op = (slots.get("memory_op") or "more_than").lower()  # at_most | more_than | exactly
+    if A <= 1 or records <= 0:
+        return {**slots, "_answer": ""}
+
+    bits_per_symbol = max(1, math.ceil(math.log2(A)))
+    target_bytes = int(mem_val * _VOLUME_UNIT_BYTES.get(mem_unit, 1))
+
+    if find_kind == "bits_per_char":
+        return {**slots, "_answer": str(bits_per_symbol)}
+
+    if find_kind == "min_serial_length":
+        # min L such that records * ceil(L*bits/8) (op) target_bytes.
+        for L in range(1, 1000):
+            bytes_per_rec = math.ceil(L * bits_per_symbol / 8)
+            total = records * bytes_per_rec
+            if (mem_op == "more_than" and total > target_bytes) or \
+               (mem_op == "at_most" and total <= target_bytes) or \
+               (mem_op == "exactly" and total == target_bytes):
+                return {**slots, "_answer": str(L)}
+        return {**slots, "_answer": ""}
+
+    if find_kind == "min_total_memory":
+        L = _ni(slots.get("serial_length")) or 1
+        bytes_per_rec = math.ceil(L * bits_per_symbol / 8)
+        return {**slots, "_answer": str(records * bytes_per_rec)}
+
+    if find_kind == "max_record_count":
+        L = _ni(slots.get("serial_length")) or 1
+        bytes_per_rec = math.ceil(L * bits_per_symbol / 8)
+        return {**slots, "_answer": str(target_bytes // bytes_per_rec)}
+
+    return {**slots, "_answer": ""}
+
+
+def _answer_ege_bit_encoding(resolved: dict) -> str:
+    return resolved.get("_answer", "")
+
+
+# ── EGE №14: Number-system polynomial expressions ────────────────────────────
+
+def _to_base_digits(n: int, base: int) -> list[int]:
+    """Returns the base-b digits of |n|, least-significant first. n=0 → [0]."""
+    if base < 2:
+        return [n]
+    n = abs(n)
+    if n == 0:
+        return [0]
+    out = []
+    while n:
+        out.append(n % base)
+        n //= base
+    return out
+
+
+def _resolve_ege_bases_poly(slots: dict) -> dict:
+    """Slots: terms_json (list of {coef, base, exp, sign}), final_base, find_kind, digit.
+
+    Computes Σ sign*coef*base^exp using Python bigints, writes the result in `final_base`,
+    and returns the count of zeros / specific digit / digit sum / count of even digits.
+    """
+    terms = _loadj(slots.get("terms_json"), None)
+    final_base = _ni(slots.get("final_base")) or 2
+    find_kind = slots.get("find_kind") or "count_zeros"
+    digit_target = _ni(slots.get("digit")) or 0
+    if not isinstance(terms, list) or not terms:
+        return {**slots, "_answer": ""}
+
+    total = 0
+    for t in terms:
+        coef = _ni(t.get("coef")) if isinstance(t, dict) else None
+        base = _ni(t.get("base")) if isinstance(t, dict) else None
+        exp = _ni(t.get("exp")) if isinstance(t, dict) else None
+        sign = (t.get("sign") if isinstance(t, dict) else "+") or "+"
+        if coef is None or base is None or exp is None:
+            continue
+        value = coef * (base ** exp)
+        total += value if sign == "+" else -value
+
+    digits = _to_base_digits(total, final_base)
+    if find_kind == "count_zeros":
+        return {**slots, "_answer": str(sum(1 for d in digits if d == 0))}
+    if find_kind == "count_digit":
+        return {**slots, "_answer": str(sum(1 for d in digits if d == digit_target))}
+    if find_kind == "digit_sum":
+        return {**slots, "_answer": str(sum(digits))}
+    if find_kind == "count_even":
+        return {**slots, "_answer": str(sum(1 for d in digits if d % 2 == 0))}
+    if find_kind == "count_odd":
+        return {**slots, "_answer": str(sum(1 for d in digits if d % 2 == 1))}
+    return {**slots, "_answer": ""}
+
+
+def _answer_ege_bases_poly(resolved: dict) -> str:
+    return resolved.get("_answer", "")
+
+
+# ── EGE №17: File tuples — stub until GeneratePanel lands ────────────────────
+
+def _resolve_ege_file_tuples(slots: dict) -> dict:
+    """Stub: the answer comes from running the teacher's selection on a generated number file.
+    Phase 2 (GeneratePanel) makes the file and computes the answer; for now we let the teacher
+    set `expected_answer` manually so the variant has *some* canonical answer to grade against."""
+    return {**slots, "_answer": (slots.get("expected_answer") or "").strip()}
+
+
+def _answer_ege_file_tuples(resolved: dict) -> str:
+    return resolved.get("_answer", "")
+
+
 # ---------------------------------------------------------------------------
 # Dispatch tables
 # ---------------------------------------------------------------------------
@@ -1057,6 +1668,15 @@ _RESOLVERS = {
     "program-trace":       _resolve_trace,
     "search-queries":      _resolve_search,
     "count-paths":         _resolve_paths,
+    "ege-network-mask":    _resolve_ege_network_mask,
+    "ege-graph-shortest":  _resolve_ege_graph_shortest,
+    "ege-fano-unknown":    _resolve_ege_fano_unknown,
+    "ege-encoding-volume": _resolve_ege_encoding_volume,
+    "ege-word-list":       _resolve_ege_word_list,
+    "ege-xlsx-rows":       _resolve_ege_xlsx_rows,
+    "ege-bit-encoding":    _resolve_ege_bit_encoding,
+    "ege-bases-poly":      _resolve_ege_bases_poly,
+    "ege-file-tuples":     _resolve_ege_file_tuples,
 }
 
 _ANSWER_COMPUTERS = {
@@ -1070,6 +1690,15 @@ _ANSWER_COMPUTERS = {
     "program-trace":       _answer_trace_v2,
     "search-queries":      _answer_search,
     "count-paths":         _answer_paths,
+    "ege-network-mask":    _answer_ege_network_mask,
+    "ege-graph-shortest":  _answer_ege_graph_shortest,
+    "ege-fano-unknown":    _answer_ege_fano_unknown,
+    "ege-encoding-volume": _answer_ege_encoding_volume,
+    "ege-word-list":       _answer_ege_word_list,
+    "ege-xlsx-rows":       _answer_ege_xlsx_rows,
+    "ege-bit-encoding":    _answer_ege_bit_encoding,
+    "ege-bases-poly":      _answer_ege_bases_poly,
+    "ege-file-tuples":     _answer_ege_file_tuples,
 }
 
 # ---------------------------------------------------------------------------

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 
-from server.models import SessionLocal, TaskTemplate, TaskTopic
+from server.models import SessionLocal, TaskTemplate, TaskTopic, ExamTrack
 from server.template_engine import (
     WORD_BANKS, IP_PRESETS, FANO_PRESETS, LOGIC_PRESETS,
     GRAPH_PRESETS, EXECUTOR_PRESETS, TRACE_PRESETS, SEARCH_PRESETS, PATH_PRESETS,
@@ -28,9 +28,10 @@ TEMPLATES = [
         "title": "Объём текстовой информации",
         "difficulty": "easy",
         "stem_template": (
-            "Текст хранится в кодировке {encoding} ({bits_per_char} бит на символ). "
-            "Из списка «{word_list}» одно слово вычеркнули вместе с запятой и пробелом. "
-            "Размер файла уменьшился на {delta_bytes} байт."
+            "В кодировке {encoding} каждый символ кодируется {bits_per_char} битами. "
+            "В текстовом документе записан список: «{word_list}». "
+            "Из текста вычеркнули одно слово вместе с запятой и пробелом, идущими после него. "
+            "При этом информационный объём текста уменьшился на {delta_bytes} байт."
         ),
         "question": "Какое слово было вычеркнуто?",
         "answer_format": "слово",
@@ -244,6 +245,34 @@ TEMPLATES = [
         ],
     },
 
+    {
+        "oge_task_number": 6,
+        "task_family": "program-trace",
+        "topic_slug": "program-trace",
+        "title": "Анализ программы — автогенерация пар",
+        "difficulty": "medium",
+        "stem_template": "{task_text}",
+        "question": "Запиши только число.",
+        "answer_verify": {"verify_kind": "numeric", "verify_meta": {"tolerance": 0}},
+        "slots": [
+            {
+                "id": "trace_json",
+                "label": "Программа (автогенерация)",
+                "type": "trace_builder",
+                "default": json.dumps(
+                    {"mode": "generate",
+                     "condition_id": "s_or_t_greater",
+                     "pair_set_id": "classic_oge",
+                     "count": 9},
+                    ensure_ascii=False,
+                ),
+            },
+            {"id": "task_text",     "label": "Текст",  "type": "computed"},
+            {"id": "python_cond",   "label": "Python", "type": "computed"},
+            {"id": "pairs_display", "label": "Пары",   "type": "computed"},
+        ],
+    },
+
     # ── Задание №7 — Восстановление IP-адреса ────────────────────────────────
 
     {
@@ -372,7 +401,7 @@ TEMPLATES = [
                 "id": "number",
                 "label": "Число",
                 "type": "int",
-                "range": [1, 255],
+                "range": [1, 4096],
                 "default": 42,
             },
         ],
@@ -380,52 +409,387 @@ TEMPLATES = [
 ]
 
 
-def _get_topic_id(db, slug: str) -> int | None:
+# ── EGE templates ─────────────────────────────────────────────────────────────
+# Mirrors the OGE TEMPLATES layout but uses track_slug="ege" and the new family
+# slugs from docs/EGE_CONSTRUCTOR_PLAN.md. Each one ports a corpus-validated
+# resolver in template_engine.py; we add new entries here as families land.
+EGE_TEMPLATES = [
+    # ── №1: Информационная модель — кратчайший путь/число путей ─────────────────
+    {
+        "exam_task_number": 1,
+        "task_family": "ege-graph-shortest",
+        "topic_slug": None,
+        "title": "Информационная модель: кратчайший путь",
+        "difficulty": "easy",
+        "stem_template": (
+            "Дан ориентированный/неориентированный граф городов (см. таблицу/схему). "
+            "Источник: {source}, цель: {target}.\n\n"
+            "{question_text}"
+        ),
+        "question": "",
+        "answer_format": "целое_число",
+        "answer_verify": {"verify_kind": "numeric", "verify_meta": {"tolerance": 0}},
+        "slots": [
+            {
+                "id": "graph_json",
+                "label": "Граф (узлы/рёбра)",
+                "type": "graph_builder",
+                "default": json.dumps(
+                    {"nodes": ["А","Б","В","Г","Д"],
+                     "edges": [["А","Б",2],["А","В",6],["Б","Г",3],["В","Г",1],["В","Д",5],["Г","Д",2]],
+                     "source": "А", "target": "Д"},
+                    ensure_ascii=False,
+                ),
+            },
+            {
+                "id": "question_kind", "label": "Что найти", "type": "enum",
+                "options": ["shortest_length", "count_shortest"],
+                "default": "shortest_length",
+            },
+            {"id": "source", "label": "Источник", "type": "computed"},
+            {"id": "target", "label": "Цель",     "type": "computed"},
+            {"id": "question_text", "label": "Текст вопроса", "type": "computed"},
+        ],
+    },
+
+    # ── №4: Фано — найти длину неизвестного кода ────────────────────────────────
+    {
+        "exam_task_number": 4,
+        "task_family": "ege-fano-unknown",
+        "topic_slug": None,
+        "title": "Условие Фано — неизвестный код",
+        "difficulty": "medium",
+        "stem_template": (
+            "Для передачи сообщений используется неравномерный двоичный код. "
+            "Известны коды некоторых букв: {known_codes}.\n"
+            "Найдите {want_text} длину кода буквы {unknown_letter}, при которой "
+            "код можно однозначно декодировать (условие Фано)."
+        ),
+        "question": "В ответе укажите целое число.",
+        "answer_format": "целое_число",
+        "answer_verify": {"verify_kind": "numeric", "verify_meta": {"tolerance": 0}},
+        "slots": [
+            {"id": "known_codes",    "label": "Известные коды", "type": "text",
+             "default": "А:0, Б:10, В:110"},
+            {"id": "unknown_letter", "label": "Неизвестная буква", "type": "text", "default": "Г"},
+            {"id": "want", "label": "min/max", "type": "enum",
+             "options": ["min", "max"], "default": "min"},
+            {"id": "alphabet_bits", "label": "Алфавит кода", "type": "enum",
+             "options": ["0,1", "0,1,2"], "default": "0,1"},
+            {"id": "max_len", "label": "Макс. длина перебора", "type": "int",
+             "range": [1, 12], "default": 8},
+            {"id": "want_text", "label": "min/max (текст)", "type": "computed"},
+        ],
+    },
+
+    # ── №7: Объём кодирования (растровое изображение) ──────────────────────────
+    {
+        "exam_task_number": 7,
+        "task_family": "ege-encoding-volume",
+        "topic_slug": None,
+        "title": "Объём кодирования (изображение / звук)",
+        "difficulty": "medium",
+        "stem_template": (
+            "Каждое сообщение/файл — растровое изображение {w_old}×{h_old} пикселей с глубиной {bit_depth_old} бит/пиксель. "
+            "После сжатия используется {w_new}×{h_new} с глубиной {bit_depth_new} бит/пиксель. "
+            "Передаётся {count} файлов.\n\n"
+            "Сколько {unit_out} {question_text}?"
+        ),
+        "question": "В ответе укажите целую часть числа.",
+        "answer_format": "целое_число",
+        "answer_verify": {"verify_kind": "numeric", "verify_meta": {"tolerance": 0}},
+        "slots": [
+            {"id": "subtype", "label": "Тип", "type": "enum",
+             "options": ["raster", "audio"], "default": "raster"},
+            {"id": "w_old", "label": "Ширина (старая)", "type": "int", "default": 1024},
+            {"id": "h_old", "label": "Высота (старая)", "type": "int", "default": 768},
+            {"id": "bit_depth_old", "label": "Бит/пиксель (старая)", "type": "int", "default": 30},
+            {"id": "w_new", "label": "Ширина (новая)", "type": "int", "default": 800},
+            {"id": "h_new", "label": "Высота (новая)", "type": "int", "default": 600},
+            {"id": "bit_depth_new", "label": "Бит/пиксель (новая)", "type": "int", "default": 28},
+            {"id": "count", "label": "Количество", "type": "int", "default": 100},
+            {"id": "question_kind", "label": "Что найти", "type": "enum",
+             "options": ["traffic_saved", "new_size", "old_size"],
+             "default": "traffic_saved"},
+            {"id": "unit_out", "label": "Единица ответа", "type": "enum",
+             "options": ["байт", "Кбайт", "Мбайт", "Гбайт"], "default": "Кбайт"},
+            {"id": "round_mode", "label": "Округление", "type": "enum",
+             "options": ["floor", "ceil", "exact"], "default": "floor"},
+            {"id": "question_text", "label": "Текст вопроса", "type": "computed"},
+        ],
+    },
+
+    # ── №8: Слова в алфавитном порядке ──────────────────────────────────────────
+    {
+        "exam_task_number": 8,
+        "task_family": "ege-word-list",
+        "topic_slug": None,
+        "title": "Слова в алфавитном порядке",
+        "difficulty": "medium",
+        "stem_template": (
+            "Все {word_length}-буквенные слова из букв слова «{source_word}» (без повторений в алфавите) "
+            "выписаны в алфавитном порядке и пронумерованы с 1.\n\n"
+            "Найдите ответ для условия: {find_kind} (параметр: {n_param})."
+        ),
+        "question": "В ответе укажите целое число.",
+        "answer_format": "целое_число",
+        "answer_verify": {"verify_kind": "numeric", "verify_meta": {"tolerance": 0}},
+        "slots": [
+            {"id": "source_word", "label": "Слово-источник алфавита", "type": "text",
+             "default": "МОСТ"},
+            {"id": "word_length", "label": "Длина слов", "type": "int",
+             "range": [2, 10], "default": 4},
+            {"id": "find_kind", "label": "Что найти", "type": "enum",
+             "options": ["position_of", "count_total", "count_starts_with"],
+             "default": "position_of"},
+            {"id": "n_param", "label": "Параметр", "type": "text", "default": ""},
+        ],
+    },
+
+    # ── №9: Excel — строки с условиями (stub) ──────────────────────────────────
+    {
+        "exam_task_number": 9,
+        "task_family": "ege-xlsx-rows",
+        "topic_slug": None,
+        "title": "Excel: строки с условиями (заглушка)",
+        "difficulty": "hard",
+        "stem_template": (
+            "Откройте файл электронной таблицы, содержащей {rows_count} строк по {cols_per_row} натуральных чисел.\n"
+            "Условие: {condition_text}\n\n"
+            "_(Этот шаблон сейчас в режиме заглушки — генерация xlsx появится с `GeneratePanel`.)_"
+        ),
+        "question": "В ответе запишите только число.",
+        "answer_format": "целое_число",
+        "answer_verify": {"verify_kind": "numeric", "verify_meta": {"tolerance": 0}},
+        "slots": [
+            {"id": "rows_count", "label": "Сколько строк в файле", "type": "int", "default": 1000},
+            {"id": "cols_per_row", "label": "Чисел в строке", "type": "int", "default": 7},
+            {"id": "condition_text", "label": "Условие (текст)", "type": "text",
+             "default": "одно число повторяется трижды и среднее остальных больше повторяющегося"},
+            {"id": "expected_answer", "label": "Ответ (вручную)", "type": "text", "default": ""},
+        ],
+    },
+
+    # ── №11: Битовое кодирование ─────────────────────────────────────────────
+    {
+        "exam_task_number": 11,
+        "task_family": "ege-bit-encoding",
+        "topic_slug": None,
+        "title": "Битовое кодирование (серийные номера)",
+        "difficulty": "medium",
+        "stem_template": (
+            "Каждой записи присваивается идентификатор из алфавита размером {alphabet_size} символов. "
+            "Каждый символ кодируется минимально возможным числом бит. "
+            "Всего записей: {record_count}. Объём памяти {memory_op_text} {total_memory_value} {total_memory_unit}.\n\n"
+            "Определите минимально возможную длину идентификатора."
+        ),
+        "question": "В ответе укажите целое число.",
+        "answer_format": "целое_число",
+        "answer_verify": {"verify_kind": "numeric", "verify_meta": {"tolerance": 0}},
+        "slots": [
+            {"id": "alphabet_size", "label": "Размер алфавита", "type": "int", "default": 62},
+            {"id": "record_count", "label": "Сколько записей", "type": "int", "default": 5895222},
+            {"id": "total_memory_value", "label": "Объём памяти", "type": "int", "default": 23},
+            {"id": "total_memory_unit", "label": "Единица", "type": "enum",
+             "options": ["байт", "Кбайт", "Мбайт", "Гбайт"], "default": "Мбайт"},
+            {"id": "memory_op", "label": "Условие", "type": "enum",
+             "options": ["more_than", "at_most", "exactly"], "default": "more_than"},
+            {"id": "find_kind", "label": "Что найти", "type": "enum",
+             "options": ["min_serial_length", "bits_per_char", "min_total_memory", "max_record_count"],
+             "default": "min_serial_length"},
+            {"id": "serial_length", "label": "Длина (для inv. задач)", "type": "int", "default": 0},
+            {"id": "memory_op_text", "label": "Текст условия", "type": "computed"},
+        ],
+    },
+
+    # ── №13: уже было — оставляем ─────────────────────────────────────────────
+    {
+        "exam_task_number": 13,
+        "task_family": "ege-network-mask",
+        "topic_slug": None,
+        "title": "Сети: маска, broadcast, диапазон",
+        "difficulty": "easy",
+        "stem_template": (
+            "В терминологии сетей TCP/IP маской сети называют двоичное число, "
+            "которое показывает, какая часть IP-адреса узла относится к адресу сети, "
+            "а какая — к адресу узла в этой сети. Адрес сети получается в результате "
+            "применения поразрядной конъюнкции к заданному адресу узла и его маске.\n\n"
+            "Широковещательным адресом называется специализированный адрес, в котором "
+            "на месте нулей в маске стоят единицы. Адрес сети и широковещательный адрес "
+            "не могут быть использованы для адресации сетевых устройств.\n\n"
+            "Сеть задана IP-адресом одного из входящих в неё узлов {node_ip} "
+            "и сетевой маской {mask}. Найдите {question_text}. "
+            "В ответе укажите {answer_format_text}.\n\n"
+            "Например, если бы найденный адрес был равен {example_ip}, "
+            "то в ответе следовало бы записать: {example_answer}."
+        ),
+        "question": "",
+        "answer_format": "число_или_строка",
+        "answer_verify": {"verify_kind": "exact", "verify_meta": {"strip_spaces": True}},
+        "slots": [
+            {"id": "node_ip", "label": "IP узла",  "type": "text", "default": "146.180.173.153"},
+            {"id": "mask",    "label": "Маска",     "type": "text", "default": "255.192.0.0"},
+            {
+                "id": "question_kind",
+                "label": "Что найти",
+                "type": "enum",
+                "options": [
+                    "наибольший_ip", "наименьший_ip", "адрес_сети",
+                    "broadcast", "число_узлов", "номер_узла",
+                ],
+                "default": "наибольший_ip",
+            },
+            {
+                "id": "answer_format",
+                "label": "Формат ответа",
+                "type": "enum",
+                "options": [
+                    "без_разделителей", "сумма_октетов", "точки", "число", "битов_в_маске",
+                ],
+                "default": "без_разделителей",
+            },
+            {"id": "question_text",      "label": "Текст вопроса",    "type": "computed"},
+            {"id": "answer_format_text", "label": "Текст формата",    "type": "computed"},
+            {"id": "example_ip",         "label": "Пример (IP)",      "type": "computed"},
+            {"id": "example_answer",     "label": "Пример (ответ)",   "type": "computed"},
+        ],
+    },
+
+    # ── №14: Системы счисления — многочлен в базе k ──────────────────────────
+    {
+        "exam_task_number": 14,
+        "task_family": "ege-bases-poly",
+        "topic_slug": None,
+        "title": "Системы счисления: многочлен в базе k",
+        "difficulty": "hard",
+        "stem_template": (
+            "Значение арифметического выражения (сумма слагаемых вида coef·base^exp) "
+            "записали в системе счисления с основанием {final_base}.\n\n"
+            "Найдите по условию: {find_kind} (параметр-цифра: {digit})."
+        ),
+        "question": "В ответе укажите целое число.",
+        "answer_format": "целое_число",
+        "answer_verify": {"verify_kind": "numeric", "verify_meta": {"tolerance": 0}},
+        "slots": [
+            {"id": "terms_json", "label": "Слагаемые (JSON)", "type": "text",
+             "default": json.dumps([
+                 {"coef": 1, "base": 2, "exp": 24, "sign": "+"},
+                 {"coef": 1, "base": 2, "exp": 14, "sign": "+"},
+                 {"coef": 1, "base": 2, "exp":  5, "sign": "-"},
+             ], ensure_ascii=False)},
+            {"id": "final_base", "label": "Итоговая база", "type": "int",
+             "range": [2, 36], "default": 2},
+            {"id": "find_kind", "label": "Что найти", "type": "enum",
+             "options": ["count_zeros", "count_digit", "digit_sum", "count_even", "count_odd"],
+             "default": "count_digit"},
+            {"id": "digit", "label": "Цифра (для count_digit)", "type": "int",
+             "range": [0, 35], "default": 1},
+        ],
+    },
+
+    # ── №17: Файл чисел — пары/тройки с условием (stub) ──────────────────────
+    {
+        "exam_task_number": 17,
+        "task_family": "ege-file-tuples",
+        "topic_slug": None,
+        "title": "Файл чисел: пары/тройки (заглушка)",
+        "difficulty": "hard",
+        "stem_template": (
+            "Файл `{file_name}` содержит {n_numbers} натуральных чисел в диапазоне "
+            "[{range_min}, {range_max}].\n"
+            "Условие: {condition_text}\n\n"
+            "_(Шаблон в режиме заглушки — генератор файлов появится с `GeneratePanel`.)_"
+        ),
+        "question": "В ответе укажите целое число.",
+        "answer_format": "целое_число",
+        "answer_verify": {"verify_kind": "numeric", "verify_meta": {"tolerance": 0}},
+        "slots": [
+            {"id": "file_name", "label": "Имя файла", "type": "text", "default": "17.txt"},
+            {"id": "n_numbers", "label": "Сколько чисел", "type": "int", "default": 10000},
+            {"id": "range_min", "label": "Мин. значение", "type": "int", "default": -100000},
+            {"id": "range_max", "label": "Макс. значение", "type": "int", "default": 100000},
+            {"id": "condition_text", "label": "Условие", "type": "text",
+             "default": "пары чисел, сумма которых кратна 7, индексы различаются ≤ 1000"},
+            {"id": "expected_answer", "label": "Ответ (вручную)", "type": "text", "default": ""},
+        ],
+    },
+]
+
+
+def _get_topic_id(db, slug: str | None) -> int | None:
+    if not slug:
+        return None
     topic = db.query(TaskTopic).filter(TaskTopic.slug == slug).first()
     return topic.id if topic else None
+
+
+def _get_track_id(db, slug: str) -> int | None:
+    track = db.query(ExamTrack).filter(ExamTrack.slug == slug).first()
+    return track.id if track else None
+
+
+def _upsert_template(
+    db, *, tpl: dict, track_slug: str, exam_num: int, num_field: str,
+) -> None:
+    """Generic upsert for OGE and EGE templates — same shape, different track + number field."""
+    family = tpl["task_family"]
+    # Match by (track_id, family) so OGE №13 (if any) and EGE №13 don't collide.
+    track_id = _get_track_id(db, track_slug)
+    existing = (
+        db.query(TaskTemplate)
+        .filter(TaskTemplate.widget_type == family, TaskTemplate.track_id == track_id)
+        .first()
+    )
+    tj = {
+        "schema_version": f"{track_slug}_template_v1",
+        "task_family": family,
+        num_field: exam_num,
+        "exam_task_number": exam_num,
+        "stem_template": tpl["stem_template"],
+        "question": tpl.get("question", ""),
+        "answer_format": tpl.get("answer_format", ""),
+        "answer_verify": tpl.get("answer_verify", {"verify_kind": "exact", "verify_meta": {}}),
+        "slots": tpl["slots"],
+    }
+    payload = json.dumps(tj, ensure_ascii=False)
+    if existing:
+        existing.template_json = payload
+        existing.status = "published"
+        existing.track_id = track_id
+        existing.exam_task_number = exam_num
+        if track_slug == "oge":
+            existing.oge_task_number = exam_num
+    else:
+        topic_id = _get_topic_id(db, tpl.get("topic_slug"))
+        db.add(TaskTemplate(
+            title=tpl["title"],
+            track_id=track_id,
+            exam_task_number=exam_num,
+            oge_task_number=exam_num if track_slug == "oge" else None,
+            difficulty=tpl["difficulty"],
+            widget_type=family,
+            base_topic_id=topic_id,
+            schema_version=f"{track_slug}_template_v1",
+            template_json=payload,
+            status="published",
+        ))
 
 
 def seed_templates() -> None:
     db = SessionLocal()
     try:
         for tpl in TEMPLATES:
-            oge_num = tpl["oge_task_number"]
-            family = tpl["task_family"]
-            existing = (
-                db.query(TaskTemplate)
-                .filter(
-                    TaskTemplate.oge_task_number == oge_num,
-                    TaskTemplate.widget_type == family,
-                )
-                .first()
+            _upsert_template(
+                db, tpl=tpl, track_slug="oge",
+                exam_num=tpl["oge_task_number"], num_field="oge_task_number",
             )
-            tj = {
-                "schema_version": "oge_template_v1",
-                "task_family": family,
-                "oge_task_number": oge_num,
-                "stem_template": tpl["stem_template"],
-                "question": tpl["question"],
-                "answer_format": tpl["answer_format"],
-                "answer_verify": tpl["answer_verify"],
-                "slots": tpl["slots"],
-            }
-            if existing:
-                existing.template_json = json.dumps(tj, ensure_ascii=False)
-                existing.status = "published"
-            else:
-                topic_id = _get_topic_id(db, tpl["topic_slug"])
-                db.add(TaskTemplate(
-                    title=tpl["title"],
-                    oge_task_number=oge_num,
-                    difficulty=tpl["difficulty"],
-                    widget_type=family,
-                    base_topic_id=topic_id,
-                    schema_version="oge_template_v1",
-                    template_json=json.dumps(tj, ensure_ascii=False),
-                    status="published",
-                ))
+        for tpl in EGE_TEMPLATES:
+            _upsert_template(
+                db, tpl=tpl, track_slug="ege",
+                exam_num=tpl["exam_task_number"], num_field="exam_task_number",
+            )
         db.commit()
-        print(f"[seed_templates] {len(TEMPLATES)} templates seeded.")
+        print(f"[seed_templates] {len(TEMPLATES)} OGE + {len(EGE_TEMPLATES)} EGE templates seeded.")
     finally:
         db.close()
 
