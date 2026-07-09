@@ -168,6 +168,33 @@ export const bankApi = {
   ) => api.patch<BankTask>(`/bank/tasks/${id}`, payload),
 };
 
+export type PhraseBankTopic = {
+  title: string;
+  oge_tasks: number[];
+  placeholders: string[];
+  correct: string[];
+  correct_struggle: string[];
+  incorrect: string[];
+  incorrect_repeat: string[];
+  hint: string[];
+  signature: string[];
+  [key: string]: unknown;
+};
+
+export type PhraseBank = {
+  common: Record<string, string[]>;
+  streaks: Record<string, string[]>;
+  topics: Record<string, PhraseBankTopic>;
+  voice_profiles: Record<string, unknown>;
+  [key: string]: unknown;
+};
+
+export const phraseBankApi = {
+  get: () => api.get<PhraseBank>("/teacher/phrase-bank"),
+  save: (bank: PhraseBank) =>
+    api.put<{ ok: boolean; errors: string[] }>("/teacher/phrase-bank", { bank }),
+};
+
 // ── Hints (Socratic ladder) ───────────────────────────────────────────────────
 
 export const hintApi = {

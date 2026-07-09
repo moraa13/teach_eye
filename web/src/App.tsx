@@ -14,6 +14,7 @@ import TeacherSettings from "./pages/teacher/Settings";
 import TaskConstructor from "./pages/teacher/TaskConstructor";
 import Materials from "./pages/teacher/Materials";
 import Textbooks from "./pages/teacher/Textbooks";
+import Phrases from "./pages/teacher/Phrases";
 import StudentSession from "./pages/StudentSession";
 import StudentCabinet from "./pages/student/Cabinet";
 import OnboardingAnalysis from "./pages/student/OnboardingAnalysis";
@@ -43,6 +44,7 @@ export default function App() {
         <Route path="/teacher/task-editor" element={<TaskConstructor />} />
         <Route path="/teacher/materials" element={<Materials />} />
         <Route path="/teacher/textbooks" element={<Textbooks />} />
+        <Route path="/teacher/phrases" element={<Phrases />} />
         <Route path="/teacher/schedule" element={<TeacherSchedule />} />
         <Route path="/teacher/settings" element={<TeacherSettings />} />
       </Route>

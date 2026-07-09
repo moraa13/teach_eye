@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from string import Formatter
@@ -119,6 +120,18 @@ def validate(bank: dict[str, Any] | None = None) -> list[str]:
                         errors.append(f"{topic_key}.{group}:undeclared_placeholder:{placeholder}")
 
     return errors
+
+
+def save(bank: dict[str, Any], path: str | Path = BANK_PATH) -> None:
+    errors = validate(bank)
+    if errors:
+        raise ValueError("; ".join(errors))
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_suffix(target.suffix + ".tmp")
+    temp.write_text(json.dumps(bank, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temp, target)
+    load.cache_clear()
 
 
 def _validate_phrase_list(errors: list[str], path: str, items: Any) -> None:

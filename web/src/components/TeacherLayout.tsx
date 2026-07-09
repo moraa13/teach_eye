@@ -13,6 +13,7 @@ const NAV: NavItem[] = [
   { to: "/teacher/library",  icon: "📚",  label: "Библиотека" },
   { to: "/teacher/materials", icon: "📖", label: "Материалы" },
   { to: "/teacher/textbooks", icon: "📑", label: "Учебники" },
+  { to: "/teacher/phrases", icon: "✦", label: "Фразы" },
   { to: "/teacher/board",    icon: "🗂",  label: "Редактор" },
   { to: "/teacher/task-editor", icon: "🧩", label: "Конструктор" },
   { to: "/teacher/roster",   icon: "👥",  label: "Ученики" },

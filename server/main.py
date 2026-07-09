@@ -395,6 +395,10 @@ class BankGradeRequest(BaseModel):
     scene_id: int | None = None
 
 
+class PhraseBankSaveRequest(BaseModel):
+    bank: dict = Field(default_factory=dict)
+
+
 class TemplatePreviewRequest(BaseModel):
     slot_values: dict = Field(default_factory=dict)
     extra_text: str = ""
@@ -4512,6 +4516,27 @@ def export_csv(_teacher: Identity = Depends(require_teacher), db: DBSession = De
 # ---------------------------------------------------------------------------
 # UI labels — DB-backed bundle for the web client (see shared/ui_labels.py).
 # ---------------------------------------------------------------------------
+
+@app.get("/teacher/phrase-bank")
+def get_teacher_phrase_bank(_teacher: Identity = Depends(require_teacher)):
+    from shared import phrase_bank
+
+    return phrase_bank.load()
+
+
+@app.put("/teacher/phrase-bank")
+def save_teacher_phrase_bank(
+    payload: PhraseBankSaveRequest,
+    _teacher: Identity = Depends(require_teacher),
+):
+    from shared import phrase_bank
+
+    try:
+        phrase_bank.save(payload.bank)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"errors": str(exc).split("; ")})
+    return {"ok": True, "errors": []}
+
 
 @app.get("/labels")
 def get_labels_bundle(db: DBSession = Depends(get_db)):
