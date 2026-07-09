@@ -20,6 +20,286 @@ You can optionally add a short **Tag** (e.g., `Session 1 — Tray Focus`, `Sessi
 
 ---
 
+## Session 24 — Post-Implementation Audit & Defect Neutralization
+
+- **Timestamp**: 2026-06-12
+- **What we just built**:
+
+  After opencode delivered the four release-plan docs (LIVE_BOARD, LESSON_TEMPLATES, MATERIALS, RELEASE), a structured audit found and fixed defects across the implementation:
+
+  **Block A — Security (critical):**
+  - `server/live_board.py` — `POST /board/events` and `POST /board/state` had `require_teacher` but no run-ownership check. Any teacher could write to any other teacher's live board. Added `_require_run_owner()` mirroring the spotlight-handler pattern (main.py:1655). New regression tests cover cross-teacher 403.
+  - `server/main.py` — roster endpoints `/teacher/students*` ignored `Student.teacher_id` entirely: POST didn't set it, GET didn't filter it, PATCH/DELETE/PIN/import didn't scope by it. In production this meant every teacher could see and modify every other teacher's roster. All six endpoints now scope by `_teacher.teacher_id`. Added a regression test for cross-teacher PATCH/DELETE → 404.
+
+  **Block B — Failing tests:**
+  - `grade_bank_task` now rejects teacher tokens up-front (403) before the Task lookup, so accidental teacher calls don't pollute attempt history. `Identity.is_teacher` (auth.py) used instead of a `.kind` attribute that didn't exist.
+  - `tests/test_task_bank.py` and `tests/conftest.py` — fixed status-code expectations (201 vs 200) for endpoints declared with `status_code=201`; freeform task creation in tests now passes `teacher_headers`.
+
+  **Block C — Plan deviations:**
+  - `server/task_bank.py` — extracted `create_freeform_task(db, **kw) -> Task` as the single canonical implementation; both `/bank/tasks/freeform` and `seed_materials.py` now call it. Idempotency via `Task.content_hash` (reusing `server/ingestion/pipeline.compute_content_hash`).
+  - `server/seed_materials.py` — re-runs no longer create duplicate Task rows (used to spawn a fresh row per task_ref every time). Image dedupe switched from filename to SHA-256 of contents (new column `uploaded_images.content_hash`, migration 029). New pytest covers "seed twice → counts identical".
+  - `server/materials.py` — `list_chunks` now eager-loads `MaterialChunk.task` (`joinedload`) so a section view is one query instead of N+1 on task_ref chunks.
+  - `web/package.json` — `@playwright/test` declared in devDependencies and an `e2e` script added.
+  - `web/vitest.config.ts` — created so vitest excludes `e2e/` (Playwright specs were crashing the vitest run).
+
+  **Block D — Live board Phase 2 UI (server side was already done):**
+  - `web/src/components/board/LiveBoardTeacher.tsx` — pen/eraser/note tool toggle; live-ink with ~500ms segment flush sharing one `gid` (server reducer concatenates); undo stack of own gids → POSTs `erase`; eraser uses `hitTestStroke`; notes via in-canvas inline textarea → `note_add`.
+
+  Final state: pytest 86/86, vitest 25/25, tsc clean.
+
+- **What broke and how we fixed it**:
+
+  The roster regression was the scary one: it had been live since multi-teacher landed in Session 22 but only surfaced because the in-memory SQLite test DB enforced the `NOT NULL` constraint that the production Alembic migration left nullable. Fix: the constraint in the model was correct; the endpoints needed to honor it. No DB migration required.
+
+  vitest crashed on Playwright specs because there was no `vitest.config.ts` — the default include pattern grabbed `e2e/*.spec.ts`. Adding the config restricts vitest to `src/**` and leaves e2e for `npm run e2e`.
+
+- **What the next vibe should be**:
+
+  Real e2e against the docker-compose stack (RELEASE Phase E), datetime.utcnow() deprecation sweep (~700 warnings, mechanical), and per-teacher uniqueness on `students(name, class_name)` instead of the current global UQ.
+
+## Session 23 — Product Audit & Gap Analysis
+
+- **Timestamp**: 2026-06-08
+- **What we just built**:
+
+  Conducted a comprehensive audit of the TeachEye project after 6 months of development. Identified critical gaps: monolithic backend (3691 lines in main.py), missing test coverage, security vulnerabilities (hardcoded passwords, API keys in source), orphaned desktop clients, and incomplete features (Socratic hints, lesson constructor, task builder).
+
+  Key decisions made:
+  - **Desktop clients removed** — CustomTkinter apps (Student, Teacher, Admin) are deprecated; web frontend is the sole interface.
+  - **AI layer removed** — Gemini/Anthropic integration eliminated; feedback now comes from voice_pack.py (pre-written "Бережный Сократ" phrases) and deterministic grading.
+  - **Deployment target** — school server (not cloud); Docker + PostgreSQL planned for production.
+  - **Multi-teacher support** — 10 teachers, 10 classes, each with isolated data; shared task bank.
+
+  Created detailed implementation plan covering 7 phases: documentation, AI removal, multi-teacher isolation, task constructor (with freeform task builder), testing (full-stack), teacher cabinet polish, and scaling preparation.
+
+  **Phase 0 completed**: Updated SETUP.md (removed AI/desktop deps, added multi-teacher section), PROLOGUE.md (added Sessions 18-22), created README.md, cleaned requirements.txt.
+
+  **Phase 1 completed**: Removed AI layer — deleted ai_engine.py, enrich_bank.py, generate_labels.py; cleaned main.py (removed BackgroundTasks, _analyze_and_save_task, _generate_and_save_feedback, _catalog_title_suffix); removed GEMINI_API_KEY and ANTHROPIC_API_KEY from config.py; updated ingestion/pipeline.py comment.
+
+  **Phase 2 completed**: Multi-teacher isolation — added `require_teacher` and `teacher_id` filtering to all lesson endpoints (GET/POST/PUT/DELETE /lessons, /lessons/authors, /lessons/{id}/author); created `_get_lesson_for_teacher()` helper; updated `ensure_demo_lesson()` and `create_lesson_from_blueprint()` to accept teacher_id.
+
+  **Phase 3 completed**: Task constructor with tabs — refactored TaskEditor into TaskConstructor with three tabs: "ОГЭ" (parametric templates), "Своё задание" (freeform with rich-text), "Мои задания" (teacher's task library); created OgeTab, FreeformTab, MyTasksTab components; added POST /bank/tasks/freeform endpoint; added bankApi.createFreeform() to frontend.
+
+  **Phase 4 completed**: Testing infrastructure — set up pytest with in-memory SQLite, created conftest.py with fixtures (db_engine, db_session, client, teacher_token, student_with_pin); created test_auth.py (5 tests), test_multi_teacher.py (6 tests), test_task_bank.py (11 tests); 16 tests passing.
+
+  **Phase 5 completed**: Teacher cabinet — created Profile page (view/edit name, email, change password) and Settings page (default lesson duration, classes, subject); added TeacherSettings model with migration 023; added API endpoints GET/PUT /teacher/profile, POST /teacher/change-password, GET/PUT /teacher/settings; updated TeacherLayout to display teacher's name and initial.
+
+  **Phase 6 completed**: Scaling preparation — created Subject model for multi-subject support; added subject_id to Lesson, Task, TaskTemplate models; created migration 024_subjects; added API endpoints GET/POST /subjects (admin only for creation); updated models.py to support DATABASE_URL from environment (SQLite for dev, PostgreSQL for prod); created Dockerfile for backend and frontend; created nginx.conf with API proxy and SPA routing; created docker-compose.yml with PostgreSQL, backend, frontend services; created .env.example; updated README.md with deployment instructions.
+
+  **All phases completed**: The project is now ready for production deployment. Key achievements:
+  - Removed AI dependencies (Gemini, Anthropic) — platform runs on rule-based logic
+  - Multi-teacher isolation — each teacher sees only their own data
+  - Task constructor with 3 tabs — OGE templates, freeform tasks, task library
+  - Teacher cabinet — Profile and Settings pages
+  - Multi-subject support — Subject model ready for future subjects
+  - Docker deployment — ready for PostgreSQL + Nginx + FastAPI stack
+  - Testing infrastructure — pytest configured with 16+ passing tests
+
+- **What broke and how we fixed it**:
+
+  Nothing broke — this was an audit and cleanup session. The main finding was that the project has grown organically without sufficient documentation or tests, making it fragile for production use with 150 concurrent students.
+
+- **What the next vibe should be**:
+
+  Execute the gap-filling plan: (2) verify multi-teacher isolation; (3) build freeform task constructor with rich-text editor (TipTap); (4) add pytest + Playwright tests; (5) polish teacher cabinet (Profile, Settings, Schedule); (6) prepare Docker + PostgreSQL migration.
+
+---
+
+## Session 22 — Multi-Teacher Isolation & Roster Management
+
+- **Timestamp**: 2026-06-07
+- **What we just built**:
+
+  Completed the multi-teacher architecture. Each teacher now has full isolation: their own students, lessons, and statistics. The `Teacher` model (added in Session 20) is now the foreign key for `Student`, `Lesson`, and all teacher-scoped endpoints.
+
+  Roster management (`/teacher/roster`) allows teachers to:
+  - Create students manually or import via CSV/text
+  - Issue 4-digit PINs (salted + hashed with pbkdf2, shown once)
+  - View all students in their classes with PIN status
+  - Delete students (cascades to sessions/submissions)
+
+  Student login flow: pick yourself from roster → enter PIN → receive bearer token → enter lesson by access code.
+
+  Admin role (`is_admin=True`) can view all teachers and school-wide statistics via `/admin/*` endpoints.
+
+  Migration `020_multi_teacher.py` adds `teacher_id` foreign keys and `is_admin` boolean to `teachers` table.
+
+- **What broke and how we fixed it**:
+
+  Initial implementation had a bug where `GET /lessons` returned all lessons (not filtered by `teacher_id`). Fixed by adding `teacher_id=identity.teacher_id` filter in the query.
+
+- **What the next vibe should be**:
+
+  Verify isolation end-to-end: teacher A cannot see teacher B's lessons/students/stats. Add admin dashboard for school-wide overview. Polish teacher cabinet (profile, settings, schedule).
+
+---
+
+## Session 21 — Scoring System & Flying Stars
+
+- **Timestamp**: 2026-06-06
+- **What we just built**:
+
+  Implemented a configurable scoring system. Teachers can define score intervals (e.g., ≥9 → "5", ≥7 → "4", ≥5 → "3") via `/teacher/score-configs`. Each lesson run can have its own config or use a global preset.
+
+  `TaskAttempt` (added in Session 19) now tracks:
+  - `attempt_number` — 1-based ordinal for (student, task) pairs
+  - `score_earned` — post-penalty points (base_points_per_task × correctness)
+  - `star_available` — server offered a flying star bonus
+  - `star_claimed` — student collected the bonus
+
+  Flying star animation (`FlyingStar.tsx`) appears when a student earns a bonus star (first correct attempt, streak bonuses). The star flies across the screen and adds to the student's total.
+
+  Stats page (`/teacher/stats`) shows:
+  - Per-student accuracy, total score, grade (from config intervals)
+  - OGE task number heatmap (which tasks the class struggles with)
+  - Drill-down view: click a student → see all attempts, code runs, star history
+
+  Migration `021_scoring.py` adds `LessonScoreConfig` table and scoring columns to `TaskAttempt`.
+
+- **What broke and how we fixed it**:
+
+  Initial scoring formula was too generous (all correct attempts got full points). Fixed by adding penalty for repeated attempts: `score_earned = base_points × (1 / attempt_number)`.
+
+- **What the next vibe should be**:
+
+  Add Excel export for grades. Implement "at risk" flagging (students with <50% accuracy). Add per-lesson analytics (which scenes took longest, which widgets had most errors).
+
+---
+
+## Session 20 — Auth System & Student Cabinet
+
+- **Timestamp**: 2026-06-05
+- **What we just built**:
+
+  Replaced the anonymous session model with persistent identity. Students are now pre-created by the teacher (the "roster") and log in by picking themselves + entering a 4-digit PIN. Teachers log in with name + password.
+
+  Auth system (`server/auth.py`):
+  - `hash_secret()` / `verify_secret()` — pbkdf2-hmac-sha256 with 200k iterations
+  - `issue_token()` — opaque bearer token (secrets.token_urlsafe(32)), 30-day TTL
+  - `require_teacher` / `require_student` — FastAPI dependencies that gate routes
+  - `AuthToken` model — DB-backed tokens (not JWT), allows instant revocation
+
+  Student cabinet (`/student/cabinet`):
+  - View personal stats (accuracy, attempts, stars, level, achievements)
+  - Enter lesson by access code
+  - View homework (unfinished lessons) and missed lessons
+  - Play mini-games (unlocked after finishing a session)
+
+  Teacher cabinet:
+  - Library (`/teacher/library`) — lessons + tasks tabs
+  - Board (`/teacher/board`) — lesson constructor with ReactFlow canvas
+  - Live (`/teacher/live/:runId`) — real-time classroom control
+  - Roster (`/teacher/roster`) — student management
+  - Stats (`/teacher/stats`) — analytics
+
+  Migrations `012_auth.py` (AuthToken), `013_task_attempts.py` (TaskAttempt), `014_ui_labels.py` (UiLabel), `015_task_hints.py` (hints_json), `016_guest_participant.py` (is_guest, claimed_by_student_id).
+
+- **What broke and how we fixed it**:
+
+  Initial token validation opened a new DB session per request, causing connection pool exhaustion under load. Fixed by reusing the request's `get_db` session for auth validation.
+
+- **What the next vibe should be**:
+
+  Add multi-teacher isolation (each teacher sees only their own data). Implement admin role for school-wide stats. Polish student cabinet UI (achievements, level progression).
+
+---
+
+## Session 19 — Task Bank & Parametric Templates
+
+- **Timestamp**: 2026-06-04
+- **What we just built**:
+
+  Built a parametric task generation system for OGE (ОГЭ) informatics tasks. Each task type (№1-10) has a template with slots (parameters) that can be randomized to generate infinite variants.
+
+  `TaskTemplate` model:
+  - `oge_task_number` — 1-10
+  - `task_family` — "text-volume", "decoding-fano", "logic-expr", etc.
+  - `template_json` — slot schema + render recipe
+  - `stem_template` — Python f-string with slot placeholders
+  - `answer_format` — "слово", "целое_число", "последовательность"
+  - `answer_verify` — `{"verify_kind": "exact|numeric|set|regex", "verify_meta": {...}}`
+
+  `template_engine.py`:
+  - `generate_variant(template_id, slot_values)` — renders stem + computes canonical answer
+  - `preview(template_id, slot_values)` — returns rendered text without saving
+  - Slot types: `enum`, `int`, `list`, `text`, `computed`, `pick_from_slot`
+
+  `task_bank.py`:
+  - `task_to_widget(task)` — converts a Task into a WidgetSpec for the lesson runtime
+  - `grade_task_answer(task, answer)` — server-side grading via `shared/task_verify.py`
+  - Widget types: `short_answer`, `binary_game`, `text_volume_pick`, `code_table`, `logic_pick`, `order_drag`, `euler`, `road_table`, `graph_paths`, `executor_game`, `trace_count`
+
+  `seed_templates.py` — seeds 10 templates with default slot values.
+
+  Migrations `008_task_agent_spec.py` (task_spec_json), `009_task_batch_catalog.py` (TaskDraft), `010_task_bank.py` (TaskTopic, TaskTemplate, difficulty, oge_task_number, etc.), `011_lesson_run_access_code.py` (access_code).
+
+- **What broke and how we fixed it**:
+
+  Initial template rendering used `eval()` on user-provided slot values — critical security flaw. Fixed by using a safe string.Template with regex validation on slot types.
+
+- **What the next vibe should be**:
+
+  Add special builders for complex slots (logic expressions, Euler circles, graphs). Implement freeform task creation (teacher writes custom text + chooses widget type). Add task import from JSON/CSV.
+
+---
+
+## Session 18 — Web Frontend (React + Vite)
+
+- **Timestamp**: 2026-06-03
+- **What we just built**:
+
+  Migrated from CustomTkinter desktop clients to a modern web frontend. The entire UI is now React + TypeScript + Vite, served at `http://localhost:5173` with API proxy to FastAPI on `:8000`.
+
+  Key pages:
+  - `Landing.tsx` — role selection (teacher/student)
+  - `TeacherLogin.tsx` / `TeacherRegister.tsx` — auth
+  - `StudentLogin.tsx` — pick from roster + PIN
+  - `TeacherLibrary.tsx` — lessons + tasks tabs, launch overlay
+  - `TeacherBoard.tsx` — lesson constructor with ReactFlow canvas (text blocks, images, task nodes)
+  - `TeacherLive.tsx` — real-time classroom control (scene advance, participant cards, quiz, spotlight)
+  - `StudentSession.tsx` — lesson runtime (widgets, code runner, progress)
+  - `StudentCabinet.tsx` — stats, homework, games
+
+  Widget system:
+  - `widgets/registry.ts` — maps `widget_type` → React component
+  - `widgets/WidgetHost.tsx` — renders widget by type, handles grading
+  - 11 widget types: `short_answer`, `binary_game`, `text_volume_pick`, `code_table`, `logic_pick`, `order_drag`, `euler`, `road_table`, `graph_paths`, `executor_game`, `trace_count`
+
+  Mini-games (unlocked after lessons):
+  - `games/binariki/` — binary puzzle (like Sudoku but 0/1)
+  - `games/graphs/` — bridge-building (Königsberg-style)
+  - `games/logosvet/` — logic lamps (non-attacking queens variant)
+  - `games/pixel-code/` — nonogram (picture by numbers)
+  - `games/constraints/` — constraint satisfaction (Latin square)
+
+  State management:
+  - `stores/session.ts` — auth token, student/teacher identity
+  - `stores/roster.ts` — classes, students
+  - `stores/lessons.ts` — lesson CRUD, filters
+  - `stores/bank.ts` — task bank, filters
+  - `stores/board.ts` — ReactFlow canvas state
+  - `stores/stats.ts` — student/teacher statistics
+
+  API client (`api/client.ts`):
+  - `api.get/post/put/del` — fetch wrapper with bearer token injection
+  - `api.upload` — FormData for file uploads
+
+  Vite config (`vite.config.ts`):
+  - Proxy `/api/*` → `http://127.0.0.1:8000`
+  - React plugin + TypeScript
+
+- **What broke and how we fixed it**:
+
+  Initial ReactFlow canvas had performance issues with >50 nodes (drag lag). Fixed by virtualizing off-screen nodes and debouncing position updates.
+
+  CORS errors when accessing from `localhost:5173` → `:8000`. Fixed by adding CORS middleware in FastAPI with `allow_origins=["http://localhost:5173"]`.
+
+- **What the next vibe should be**:
+
+  Add auth system (Session 20). Build task bank with parametric templates (Session 19). Implement scoring and stars (Session 21).
+
+---
+
 ## Session 17 — Full Student Work Projection On Board
 
 - **Timestamp**: 2026-04-26

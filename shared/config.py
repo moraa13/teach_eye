@@ -54,9 +54,14 @@ SERVER_URL = "http://127.0.0.1:8000"
 # [LOGIC-ANCHOR] A single lesson session is capped at 45 minutes.
 SESSION_DURATION_SECONDS = 45 * 60
 
-# AI integration
-# [STUB-FOR-VIBE] Replace with a real key before Session 3: Gemini AI Feedback.
-GEMINI_API_KEY = "YOUR_GEMINI_API_KEY_HERE"
+# Batch task catalog keys → title prefix (Решу ОГЭ / КЕГЭ / ФИПИ).
+TASK_SOURCE_PREFIX: dict[str, str] = {
+    "reshu_oge": "A",
+    "kege": "B",
+    "fipi": "C",
+}
+
+# AI integration — removed in Session 23. Platform runs on rule-based logic only.
 
 # Tray
 TRAY_TOOLTIP = "Teacher's Eye — session active"

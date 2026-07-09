@@ -1,0 +1,5 @@
+# Dependencies for the offline book-import pipeline. NOT installed in the production
+# image — they only run on a maintainer's machine when adding a new textbook.
+pdfplumber>=0.11
+pypdfium2>=4.30
+Pillow>=10.0
