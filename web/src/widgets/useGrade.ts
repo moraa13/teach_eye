@@ -34,9 +34,9 @@ export function useGrade(
       const seed = `${ctx?.lesson_run_id ?? "x"}:${taskId}:${attemptRef.current}`;
       if (ogeNum != null) {
         const key = res.correct ? `task.correct.${ogeNum}` : `task.incorrect.${ogeNum}`;
-        setPhrase(t(key, seed));
+        setPhrase(res.voice_line || t(key, seed));
       } else {
-        setPhrase("");
+        setPhrase(res.voice_line || "");
       }
       if (res.score_earned != null) setScoreEarned(res.score_earned);
       if (res.attempt_number != null) setAttemptNumber(res.attempt_number);

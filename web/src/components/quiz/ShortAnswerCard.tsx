@@ -61,9 +61,9 @@ export default function ShortAnswerCard({ widget, onCorrect, onWrong, lessonRunI
       const ogeNum = res.oge_task_number;
       if (ogeNum != null) {
         const key = res.correct ? `task.correct.${ogeNum}` : `task.incorrect.${ogeNum}`;
-        setPhrase(t(key, `${cfg.task_id}:${nextAttempt}`));
+        setPhrase(res.voice_line || t(key, `${cfg.task_id}:${nextAttempt}`));
       } else {
-        setPhrase("");
+        setPhrase(res.voice_line || "");
       }
       if (res.score_earned != null) setScoreEarned(res.score_earned);
       if (res.attempt_number != null) setAttemptNumber(res.attempt_number);

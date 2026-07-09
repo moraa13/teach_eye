@@ -83,6 +83,7 @@ class TestGrading:
         assert response.status_code == 200
         data = response.json()
         assert data["correct"] is True
+        assert isinstance(data.get("voice_line"), str) and data["voice_line"]
 
     def test_grade_incorrect_answer(self, client: TestClient, student_headers: dict, teacher_headers: dict):
         """Grading an incorrect answer returns correct=False."""
@@ -104,6 +105,7 @@ class TestGrading:
         assert response.status_code == 200
         data = response.json()
         assert data["correct"] is False
+        assert isinstance(data.get("voice_line"), str) and data["voice_line"]
 
     def test_grade_requires_student_auth(self, client: TestClient, teacher_headers: dict):
         """Grading requires student authentication."""

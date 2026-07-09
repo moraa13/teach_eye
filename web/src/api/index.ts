@@ -122,6 +122,7 @@ export const bankApi = {
     api.post<{
       correct: boolean;
       oge_task_number: number | null;
+      voice_line?: string | null;
       attempt_number?: number;
       score_earned?: number;
       star_available?: boolean;

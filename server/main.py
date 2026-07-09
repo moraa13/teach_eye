@@ -3251,9 +3251,16 @@ def grade_bank_task(
         raise HTTPException(status_code=404, detail="Task not found")
     correct = task_bank.grade_task_answer(task, payload.answer)
     scoring = _record_attempt(db, identity, task, payload.answer, correct, payload.lesson_run_id, payload.scene_id)
+    attempt_number = int(scoring.get("attempt_number", 1)) if scoring else 1
+    from shared.phrase_bank import feedback_event, pick as phrase_pick, topic_key_for_oge_task
+    topic_key = topic_key_for_oge_task(task.oge_task_number)
+    voice_seed = f"{identity.subject_id if identity else 'anon'}:{task.id}:{attempt_number}"
+    voice_line = phrase_pick(topic_key, feedback_event(correct, attempt_number), seed=voice_seed)
     # [LOGIC-ANCHOR] oge_task_number is returned so the web client can pick the right
     # ui_labels key (task.correct.N / task.incorrect.N) without a second fetch.
     resp: dict = {"correct": correct, "oge_task_number": task.oge_task_number}
+    if voice_line:
+        resp["voice_line"] = voice_line
     if scoring:
         resp.update(scoring)
     return resp
