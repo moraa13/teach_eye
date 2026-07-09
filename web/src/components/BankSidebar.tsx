@@ -12,6 +12,7 @@ const DIFF_DOT: Record<string, string> = {
   hard: "bg-rose-400",
 };
 const OGE_NUMS = Array.from({ length: 10 }, (_, i) => i + 1);
+const KEGE_NUMS = Array.from({ length: 27 }, (_, i) => i + 1);
 
 type Props = {
   open: boolean;
@@ -20,9 +21,10 @@ type Props = {
   sceneColor?: SceneColor;
   onDeleteTasks?: () => void;
   taskCount?: number;
+  docked?: boolean;
 };
 
-export default function BankSidebar({ open, onClose, onAddTask, sceneColor, onDeleteTasks, taskCount }: Props) {
+export default function BankSidebar({ open, onClose, onAddTask, sceneColor, onDeleteTasks, taskCount, docked }: Props) {
   const { bankFilter, setBankFilter } = useBoardStore();
   const { tasks, tasksLoading, tasksError, fetchTasks, setFilters } = useBankStore();
   const [searchQuery, setSearchQuery] = useState("");
@@ -31,13 +33,21 @@ export default function BankSidebar({ open, onClose, onAddTask, sceneColor, onDe
   const colorDef = getSceneColorDef(sceneColor);
 
   useEffect(() => {
-    if (bankFilter.ogeNum !== useBankStore.getState().filters.oge_task_number) {
-      setFilters({ oge_task_number: bankFilter.ogeNum });
-    }
-    if (bankFilter.difficulty !== useBankStore.getState().filters.difficulty) {
-      setFilters({ difficulty: bankFilter.difficulty });
-    }
+    const cur = useBankStore.getState().filters;
+    const isKege = bankFilter.source === "kege";
+    const wantSource = isKege ? "kege" : null;
+    const wantOge = isKege ? null : bankFilter.ogeNum;
+    const wantExam = isKege ? bankFilter.ogeNum : null;
+    const patch: Partial<typeof cur> = {};
+    if (cur.task_source !== wantSource) patch.task_source = wantSource;
+    if (cur.oge_task_number !== wantOge) patch.oge_task_number = wantOge;
+    if (cur.exam_task_number !== wantExam) patch.exam_task_number = wantExam;
+    if (cur.difficulty !== bankFilter.difficulty) patch.difficulty = bankFilter.difficulty;
+    if (Object.keys(patch).length > 0) setFilters(patch);
   }, [bankFilter, setFilters]);
+
+  const isKege = bankFilter.source === "kege";
+  const numbers = isKege ? KEGE_NUMS : OGE_NUMS;
 
   useEffect(() => {
     if (open) fetchTasks();
@@ -46,6 +56,135 @@ export default function BankSidebar({ open, onClose, onAddTask, sceneColor, onDe
   const filteredTasks = searchQuery.trim()
     ? tasks.filter((t) => t.title.toLowerCase().includes(searchQuery.toLowerCase()))
     : tasks;
+
+  if (docked) {
+    return (
+      <aside
+        className="w-72 h-full bg-white flex flex-col flex-shrink-0 border-r border-surface-200"
+        style={{ borderLeft: `3px solid ${colorDef.accent}` }}
+      >
+        <div className="flex items-center justify-between px-4 py-3 border-b border-surface-100">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: colorDef.accent }} />
+            <h2 className="font-semibold text-surface-900 text-sm truncate">Банк задач {isKege ? "КЕГЭ" : "ОГЭ"}</h2>
+          </div>
+          {onDeleteTasks && taskCount !== undefined && taskCount > 0 && (
+            <button
+              onClick={onDeleteTasks}
+              className="text-surface-400 hover:text-rose-500 hover:bg-rose-50 rounded p-1 transition-colors"
+              title={`Удалить все задания из сцены (${taskCount})`}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+              </svg>
+            </button>
+          )}
+        </div>
+
+        <div className="px-3 py-2 border-b border-surface-100 space-y-2">
+          <div className="flex gap-1.5">
+            {([{ key: "oge", label: "ОГЭ" }, { key: "kege", label: "КЕГЭ" }] as const).map((opt) => (
+              <button
+                key={opt.key}
+                onClick={() => setBankFilter({ source: opt.key, ogeNum: null })}
+                className={`flex-1 text-xs font-medium px-2.5 py-1.5 rounded-lg border transition-colors ${
+                  bankFilter.source === opt.key ? "text-white border-transparent" : "border-surface-200 text-surface-700 hover:border-brand-400"
+                }`}
+                style={bankFilter.source === opt.key ? { backgroundColor: colorDef.accent } : {}}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Поиск…"
+            className="w-full border border-surface-200 rounded-lg px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:border-brand-400 text-surface-900"
+          />
+          <div className="flex flex-wrap gap-1">
+            <button
+              onClick={() => setBankFilter({ ogeNum: null })}
+              className={`text-[10px] px-2 py-0.5 rounded-full border transition-colors ${
+                bankFilter.ogeNum === null ? "text-white border-transparent" : "border-surface-200 text-surface-700 hover:border-brand-400"
+              }`}
+              style={bankFilter.ogeNum === null ? { backgroundColor: colorDef.accent } : {}}
+            >
+              Все
+            </button>
+            {numbers.map((n) => (
+              <button
+                key={n}
+                onClick={() => setBankFilter({ ogeNum: n })}
+                className={`text-[10px] px-2 py-0.5 rounded-full border transition-colors ${
+                  bankFilter.ogeNum === n ? "text-white border-transparent" : "border-surface-200 text-surface-700 hover:border-brand-400"
+                }`}
+                style={bankFilter.ogeNum === n ? { backgroundColor: colorDef.accent } : {}}
+              >
+                №{n}
+              </button>
+            ))}
+          </div>
+          <div className="flex gap-1">
+            {([null, "easy", "medium", "hard"] as const).map((d) => (
+              <button
+                key={d ?? "all"}
+                onClick={() => setBankFilter({ difficulty: d })}
+                className={`text-[10px] px-2 py-0.5 rounded-full border transition-colors flex items-center gap-1 ${
+                  bankFilter.difficulty === d ? "text-white border-transparent" : "border-surface-200 text-surface-700 hover:border-brand-400"
+                }`}
+                style={bankFilter.difficulty === d ? { backgroundColor: colorDef.accent } : {}}
+              >
+                {d && <span className={`w-1.5 h-1.5 rounded-full ${DIFF_DOT[d]}`} />}
+                {d ? DIFF_LABELS[d] : "Все"}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto scrollbar-hide p-2 space-y-1.5">
+          {tasksLoading && (
+            <div className="flex justify-center py-8">
+              <div className="w-5 h-5 border-2 rounded-full animate-spin" style={{ borderColor: `${colorDef.accent}33`, borderTopColor: colorDef.accent }} />
+            </div>
+          )}
+          {!tasksLoading && tasksError && (
+            <div className="text-[11px] text-rose-600 bg-rose-50 rounded-lg px-2.5 py-2">{tasksError}</div>
+          )}
+          {!tasksLoading && !tasksError && filteredTasks.length === 0 && (
+            <p className="text-xs text-surface-500 text-center py-6">Задачи не найдены</p>
+          )}
+          {!tasksLoading && filteredTasks.map((task) => (
+            <div
+              key={task.id}
+              draggable
+              onDragStart={(e) => {
+                e.dataTransfer.setData("application/teacheye-task", JSON.stringify(task));
+                e.dataTransfer.effectAllowed = "copy";
+              }}
+              onDoubleClick={() => onAddTask(task)}
+              className="rounded-lg border border-surface-200 bg-surface-50 hover:bg-white hover:border-brand-300 transition-all p-2 cursor-grab active:cursor-grabbing group"
+              title="Перетащите на холст или дважды кликните"
+            >
+              <div className="flex items-center gap-1 mb-0.5">
+                {(task.exam_task_number ?? task.oge_task_number) && (
+                  <span className="text-[10px] font-bold rounded px-1 py-0.5" style={{ color: colorDef.accent, backgroundColor: `${colorDef.accent}15` }}>
+                    №{task.exam_task_number ?? task.oge_task_number}
+                  </span>
+                )}
+                {task.difficulty && (
+                  <span className={`w-1.5 h-1.5 rounded-full ${DIFF_DOT[task.difficulty]}`} />
+                )}
+              </div>
+              <p className="text-[11px] text-surface-900 leading-snug line-clamp-2">{task.title}</p>
+            </div>
+          ))}
+        </div>
+      </aside>
+    );
+  }
 
   return (
     <AnimatePresence>
@@ -122,13 +261,32 @@ export default function BankSidebar({ open, onClose, onAddTask, sceneColor, onDe
             <div className="flex items-center justify-between px-4 py-3 border-b border-surface-100">
               <div className="flex items-center gap-2">
                 <div className="w-3 h-3 rounded-full" style={{ backgroundColor: colorDef.accent }} />
-                <h2 className="font-semibold text-surface-900">Банк задач ОГЭ</h2>
+                <h2 className="font-semibold text-surface-900">Банк задач {isKege ? "КЕГЭ" : "ОГЭ"}</h2>
               </div>
               <button onClick={onClose} className="text-surface-700 hover:text-surface-900 text-lg leading-none">✕</button>
             </div>
 
             {/* Filters */}
             <div className="px-4 py-3 border-b border-surface-100 space-y-3">
+              <div className="flex gap-1.5">
+                {([
+                  { key: "oge", label: "ОГЭ" },
+                  { key: "kege", label: "КЕГЭ" },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.key}
+                    onClick={() => setBankFilter({ source: opt.key, ogeNum: null })}
+                    className={`flex-1 text-xs font-medium px-2.5 py-1.5 rounded-lg border transition-colors ${
+                      bankFilter.source === opt.key
+                        ? "text-white border-transparent"
+                        : "border-surface-200 text-surface-700 hover:border-brand-400"
+                    }`}
+                    style={bankFilter.source === opt.key ? { backgroundColor: colorDef.accent } : {}}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
               <div>
                 <input
                   type="text"
@@ -139,7 +297,7 @@ export default function BankSidebar({ open, onClose, onAddTask, sceneColor, onDe
                 />
               </div>
               <div>
-                <p className="text-xs font-medium text-surface-700 mb-1.5">Номер задания ОГЭ</p>
+                <p className="text-xs font-medium text-surface-700 mb-1.5">Номер задания {isKege ? "КЕГЭ" : "ОГЭ"}</p>
                 <div className="flex flex-wrap gap-1.5">
                   <button
                     onClick={() => setBankFilter({ ogeNum: null })}
@@ -152,7 +310,7 @@ export default function BankSidebar({ open, onClose, onAddTask, sceneColor, onDe
                   >
                     Все
                   </button>
-                  {OGE_NUMS.map((n) => (
+                  {numbers.map((n) => (
                     <button
                       key={n}
                       onClick={() => setBankFilter({ ogeNum: n })}
@@ -218,9 +376,9 @@ export default function BankSidebar({ open, onClose, onAddTask, sceneColor, onDe
                     className="p-3 cursor-grab active:cursor-grabbing"
                   >
                     <div className="flex items-center gap-1.5 mb-1">
-                      {task.oge_task_number && (
+                      {(task.exam_task_number ?? task.oge_task_number) && (
                         <span className="text-[11px] font-bold rounded px-1.5 py-0.5" style={{ color: colorDef.accent, backgroundColor: `${colorDef.accent}15` }}>
-                          №{task.oge_task_number}
+                          №{task.exam_task_number ?? task.oge_task_number}
                         </span>
                       )}
                       {task.difficulty && (

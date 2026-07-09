@@ -45,7 +45,7 @@ export default function BinaryGame({ widget, lessonRunId, sceneId, onCorrect, on
   return (
     <div className="space-y-5">
       {cfg.oge_task_number && (
-        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-50 rounded-full px-3 py-1">
+        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-500/15 rounded-full px-3 py-1">
           ОГЭ · Задание №{cfg.oge_task_number}
         </div>
       )}

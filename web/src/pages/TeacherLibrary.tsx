@@ -14,6 +14,7 @@ import LibrarySearch from "../components/library/LibrarySearch";
 import ChipFilter from "../components/library/ChipFilter";
 import DeleteConfirmModal from "../components/library/DeleteConfirmModal";
 import AuthorPickerModal from "../components/library/AuthorPickerModal";
+import TemplateGalleryModal from "../components/library/TemplateGalleryModal";
 
 // Classes list is loaded from the server via useRosterStore.
 
@@ -56,7 +57,7 @@ function NewLessonCard({ onCreate }: { onCreate: () => void }) {
   return (
     <button
       onClick={onCreate}
-      className="bg-white rounded-2xl border-2 border-dashed border-surface-200 p-4 flex flex-col items-center justify-center gap-2 min-h-[148px] hover:border-brand-300 hover:bg-brand-50/30 transition-colors text-surface-500 hover:text-brand-500"
+      className="bg-white rounded-2xl border-2 border-dashed border-surface-200 p-4 flex flex-col items-center justify-center gap-2 min-h-[148px] hover:border-brand-300 hover:bg-brand-500/15/30 transition-colors text-surface-500 hover:text-brand-500"
     >
       <span className="text-2xl">+</span>
       <span className="text-xs font-medium">Новый урок</span>
@@ -153,7 +154,7 @@ function LaunchOverlay({
                   {copied ? "✓" : "📋"}
                 </button>
               </div>
-              <p className="text-[11px] text-brand-300 mt-3"><span className="font-mono bg-white/10 rounded px-1">localhost:5173/student</span></p>
+              <p className="text-[11px] text-brand-300 mt-3"><span className="font-mono bg-white/10 rounded px-1">{window.location.origin}/student</span></p>
             </div>
             <div className="p-4 space-y-2">
               <button onClick={() => nav(`/teacher/live/${state.run.id}`)} className="w-full py-2.5 rounded-xl bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600">Открыть управление →</button>
@@ -192,6 +193,7 @@ export default function TeacherLibrary() {
     open: false,
     lesson: null,
   });
+  const [galleryOpen, setGalleryOpen] = useState(false);
 
   useEffect(() => {
     fetchLessons(true);
@@ -356,7 +358,7 @@ export default function TeacherLibrary() {
                         onAssignAuthor={(l) => setAuthorModal({ open: true, lesson: l })}
                       />
                     ))}
-                    <NewLessonCard onCreate={createEmptyLesson} />
+                    <NewLessonCard onCreate={() => setGalleryOpen(true)} />
                   </div>
                 </>
               )}
@@ -472,6 +474,13 @@ export default function TeacherLibrary() {
         authors={authors}
         onSave={handleSaveAuthor}
         onClose={() => setAuthorModal({ open: false, lesson: null })}
+      />
+
+      <TemplateGalleryModal
+        open={galleryOpen}
+        onClose={() => setGalleryOpen(false)}
+        onCreateEmpty={createEmptyLesson}
+        onCloned={(lesson) => { setGalleryOpen(false); nav(`/teacher/board?lesson=${(lesson as any).id}`); }}
       />
     </TeacherLayout>
   );

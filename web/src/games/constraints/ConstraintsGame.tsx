@@ -161,7 +161,7 @@ export default function ConstraintsGame({ onExit }: Props) {
                     onClick={() => handleCellClick(r, c)}
                     className={`w-12 h-12 rounded-lg border-2 flex items-center justify-center text-lg font-bold transition-all ${
                       cell !== null
-                        ? "bg-brand-100 border-brand-300 text-brand-700"
+                        ? "bg-brand-500/25 border-brand-300 text-brand-700"
                         : "bg-white border-surface-200 hover:border-brand-400"
                     } ${isFixed ? "opacity-60 cursor-default" : "cursor-pointer"}`}
                   >

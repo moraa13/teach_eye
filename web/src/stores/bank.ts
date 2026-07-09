@@ -7,6 +7,8 @@ const CACHE_TTL_MS = 60_000;
 
 type BankFilters = {
   oge_task_number: number | null;
+  exam_task_number: number | null;
+  task_source: string | null;
   difficulty: string | null;
   q: string;
 };
@@ -46,7 +48,7 @@ export const useBankStore = create<BankStore>((set, get) => ({
   tasks: [],
   topics: [],
   templates: [],
-  filters: { oge_task_number: null, difficulty: null, q: "" },
+  filters: { oge_task_number: null, exam_task_number: null, task_source: null, difficulty: null, q: "" },
 
   tasksLoading: false,
   topicsLoading: false,
@@ -68,6 +70,8 @@ export const useBankStore = create<BankStore>((set, get) => ({
     try {
       const tasks = await bankApi.tasks({
         oge_task_number: filters.oge_task_number ?? undefined,
+        exam_task_number: filters.exam_task_number ?? undefined,
+        task_source: filters.task_source ?? undefined,
         difficulty: filters.difficulty ?? undefined,
         q: filters.q || undefined,
       });

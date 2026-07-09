@@ -8,6 +8,8 @@ export type BankTask = {
   answer_format: string | null;
   verify_kind: string | null;
   bank_status: string | null;
+  task_source: string | null;
+  exam_task_number: number | null;
   topics: { slug: string; title: string; is_primary: boolean }[];
 };
 
@@ -41,6 +43,7 @@ export type Widget = {
   order_index?: number;
   layout?: Record<string, unknown>;
   config: Record<string, unknown>;
+  position?: { x: number; y: number };
 };
 
 export type SceneColor = "blue" | "green" | "purple" | "orange" | "pink" | "teal" | "red" | "slate";
@@ -54,6 +57,34 @@ export type TextBlock = {
   reveal?: boolean;
   reveal_delay_ms?: number;
   images?: string[];
+  position?: { x: number; y: number };
+};
+
+export type ImageBlock = {
+  id: string;
+  url: string;
+  caption?: string;
+  position?: { x: number; y: number };
+  size?: { w?: number; h?: number };
+};
+
+export type TableBlockData = {
+  id: string;
+  headers?: string[];
+  rows: string[][];
+  caption?: string;
+  variant?: "data" | "code-trace";
+  position?: { x: number; y: number };
+  size?: { w?: number; h?: number };
+};
+
+export type CodeBlockData = {
+  id: string;
+  code: string;
+  lang?: string;
+  caption?: string;
+  position?: { x: number; y: number };
+  size?: { w?: number; h?: number };
 };
 
 export type Scene = {
@@ -66,6 +97,12 @@ export type Scene = {
   widgets: Widget[];
   color?: SceneColor;
   text_blocks?: TextBlock[];
+  /** Standalone images placed on the scene that aren't attached to a text block. */
+  image_blocks?: ImageBlock[];
+  /** Structured tables (data or code-trace variants). */
+  table_blocks?: TableBlockData[];
+  /** Source code listings with optional language hint. */
+  code_blocks?: CodeBlockData[];
 };
 
 export type Lesson = {
@@ -108,6 +145,10 @@ export type LessonRun = {
   live_comment?: string | null;
   teacher_state?: {
     spotlight_session_id?: number | null;
+    visible_block_index?: number;
+    board_active?: boolean;
+    board_page?: number;
+    board_pages?: number;
   };
   /** Live quiz state, present only while a quiz is active or just ended. */
   quiz?: {
@@ -253,4 +294,18 @@ export type TeacherOverview = {
   students: TeacherStudentRow[];
   by_oge: { oge_task_number: number; attempts: number; correct: number; accuracy: number }[];
   by_topic: { topic_slug: string; title: string; attempts: number; correct: number; accuracy: number }[];
+};
+
+// ── Schedule ─────────────────────────────────────────────────────────────────
+
+export type ScheduleEntry = {
+  id: number;
+  lesson_id: number;
+  lesson_title: string | null;
+  class_name: string;
+  weekday: number;  // 0=Monday, 6=Sunday
+  lesson_number: number;  // 1-10
+  room: string | null;
+  active: boolean;
+  created_at: string | null;
 };

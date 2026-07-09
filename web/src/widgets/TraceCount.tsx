@@ -42,13 +42,13 @@ export default function TraceCount({ widget, lessonRunId, sceneId, onCorrect, on
   return (
     <div className="space-y-4">
       {cfg.oge_task_number && (
-        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-50 rounded-full px-3 py-1">
+        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-500/15 rounded-full px-3 py-1">
           ОГЭ · Задание №{cfg.oge_task_number}
         </div>
       )}
 
       {/* Python program */}
-      <pre className="text-xs bg-surface-900 text-surface-0 rounded-xl p-3 overflow-x-auto leading-relaxed">
+      <pre className="text-xs bg-surface-900 text-white rounded-xl p-3 overflow-x-auto leading-relaxed">
 {`s = int(input())
 t = int(input())
 if ${cfg.python_cond}:

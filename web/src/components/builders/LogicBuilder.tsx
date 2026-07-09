@@ -4,7 +4,6 @@ type Term = { var: string; op: string; value: number; neg?: boolean };
 type Expr = { want: "min" | "max"; terms: Term[]; joins: string[] };
 
 const OPS = [">", "≥", "<", "≤", "=", "≠"];
-// Stored op uses ASCII-friendly forms the server understands.
 const OP_STORE: Record<string, string> = { ">": ">", "≥": ">=", "<": "<", "≤": "<=", "=": "=", "≠": "≠" };
 const OP_SHOW: Record<string, string> = { ">": ">", ">=": "≥", "<": "<", "<=": "≤", "=": "=", "≠": "≠" };
 
@@ -27,7 +26,7 @@ type Props = {
   showWant?: boolean;
 };
 
-/** Builds a logic expression: conditions joined by И/ИЛИ, each optionally negated (НЕ). */
+/** Builds a logic expression with a vertical, card-style layout. */
 export default function LogicBuilder({ value, onChange, vars = ["x"], showWant = true }: Props) {
   const expr = parse(value);
 
@@ -41,7 +40,11 @@ export default function LogicBuilder({ value, onChange, vars = ["x"], showWant =
     set({ ...expr, joins });
   }
   function addTerm() {
-    set({ ...expr, terms: [...expr.terms, { var: vars[0], op: "<", value: 0 }], joins: [...expr.joins, "И"] });
+    set({
+      ...expr,
+      terms: [...expr.terms, { var: vars[0], op: "<", value: 0 }],
+      joins: [...expr.joins, "И"],
+    });
   }
   function removeTerm(i: number) {
     if (expr.terms.length <= 1) return;
@@ -53,7 +56,7 @@ export default function LogicBuilder({ value, onChange, vars = ["x"], showWant =
   const cell = "text-sm border border-surface-200 rounded-lg px-2 py-1.5 bg-white focus:outline-none focus:border-brand-400 text-surface-900";
 
   return (
-    <div className="space-y-2 rounded-xl border border-surface-200 p-3 bg-surface-50/50">
+    <div className="space-y-2">
       {showWant && (
         <div className="flex items-center gap-2">
           <span className="text-xs text-surface-600">Найти</span>
@@ -64,44 +67,80 @@ export default function LogicBuilder({ value, onChange, vars = ["x"], showWant =
         </div>
       )}
 
-      {expr.terms.map((t, i) => (
-        <div key={i}>
-          {i > 0 && (
-            <select value={expr.joins[i - 1] ?? "И"} onChange={(e) => setJoin(i - 1, e.target.value)} className={`${cell} my-1 font-semibold`}>
-              <option value="И">И</option>
-              <option value="ИЛИ">ИЛИ</option>
-            </select>
-          )}
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => patchTerm(i, { neg: !t.neg })}
-              className={`px-2 py-1.5 rounded-lg text-xs font-semibold border ${t.neg ? "bg-brand-500 text-white border-brand-500" : "bg-white text-surface-600 border-surface-200"}`}
-              title="НЕ (отрицание)"
-            >
-              НЕ
-            </button>
-            {vars.length > 1 ? (
-              <select value={t.var} onChange={(e) => patchTerm(i, { var: e.target.value })} className={cell}>
-                {vars.map((v) => <option key={v} value={v}>{v}</option>)}
-              </select>
-            ) : (
-              <span className="font-mono text-sm px-1">{t.var}</span>
+      <div className="space-y-2">
+        {expr.terms.map((t, i) => (
+          <div key={i} className="space-y-1.5">
+            {i > 0 && (
+              <div className="flex justify-center">
+                <select
+                  value={expr.joins[i - 1] ?? "И"}
+                  onChange={(e) => setJoin(i - 1, e.target.value)}
+                  className={`${cell} font-semibold text-xs text-center`}
+                >
+                  <option value="И">И</option>
+                  <option value="ИЛИ">ИЛИ</option>
+                </select>
+              </div>
             )}
-            <select value={OP_SHOW[t.op] ?? t.op} onChange={(e) => patchTerm(i, { op: OP_STORE[e.target.value] ?? e.target.value })} className={cell}>
-              {OPS.map((o) => <option key={o} value={o}>{o}</option>)}
-            </select>
-            <input
-              type="number"
-              value={t.value}
-              onChange={(e) => patchTerm(i, { value: Number(e.target.value) })}
-              className={`${cell} w-20`}
-            />
-            {expr.terms.length > 1 && (
-              <button onClick={() => removeTerm(i)} className="text-surface-400 hover:text-rose-500 px-1" title="Убрать">✕</button>
-            )}
+            <div className="flex items-center gap-2 rounded-xl border border-surface-200 bg-white px-3 py-2 shadow-sm">
+              <button
+                onClick={() => patchTerm(i, { neg: !t.neg })}
+                className={`shrink-0 px-2 py-1 rounded-md text-xs font-bold border transition-colors ${
+                  t.neg
+                    ? "bg-brand-500 text-white border-brand-500"
+                    : "bg-surface-50 text-surface-500 border-surface-200 hover:border-brand-300"
+                }`}
+                title="НЕ (отрицание)"
+              >
+                НЕ
+              </button>
+
+              <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                {t.neg && <span className="text-brand-600 font-bold text-sm select-none">¬(</span>}
+
+                {vars.length > 1 ? (
+                  <select value={t.var} onChange={(e) => patchTerm(i, { var: e.target.value })} className={cell}>
+                    {vars.map((v) => (
+                      <option key={v} value={v}>{v}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="font-mono text-sm font-semibold text-surface-900 px-1">{t.var}</span>
+                )}
+
+                <select
+                  value={OP_SHOW[t.op] ?? t.op}
+                  onChange={(e) => patchTerm(i, { op: OP_STORE[e.target.value] ?? e.target.value })}
+                  className={cell}
+                >
+                  {OPS.map((o) => (
+                    <option key={o} value={o}>{o}</option>
+                  ))}
+                </select>
+
+                <input
+                  type="number"
+                  value={t.value}
+                  onChange={(e) => patchTerm(i, { value: Number(e.target.value) })}
+                  className={`${cell} w-20`}
+                />
+
+                {t.neg && <span className="text-brand-600 font-bold text-sm select-none">)</span>}
+              </div>
+
+              {expr.terms.length > 1 && (
+                <button
+                  onClick={() => removeTerm(i)}
+                  className="shrink-0 text-surface-400 hover:text-rose-500 px-1 text-sm"
+                  title="Убрать"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
           </div>
-        </div>
-      ))}
+        ))}
+      </div>
 
       <button onClick={addTerm} className="text-xs text-brand-600 hover:text-brand-700 font-medium">
         + добавить условие

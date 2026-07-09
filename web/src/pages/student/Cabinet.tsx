@@ -134,7 +134,7 @@ export default function StudentCabinet() {
           <>
         <form
           onSubmit={joinByCode}
-          className="rounded-2xl border border-brand-200 bg-brand-50 p-4 flex flex-col sm:flex-row sm:items-center gap-3"
+          className="rounded-2xl border border-brand-200 bg-brand-500/15 p-4 flex flex-col sm:flex-row sm:items-center gap-3"
         >
           <div className="flex-1">
             <p className="text-sm font-semibold text-surface-900">Войти в урок</p>
@@ -246,11 +246,11 @@ export default function StudentCabinet() {
                 const unlocked = achievements.filter((a) => a.unlocked);
                 return (
                   <>
-                    <div className="rounded-2xl border border-brand-200 bg-brand-50 p-4 mb-4">
+                    <div className="rounded-2xl border border-brand-200 bg-brand-500/15 p-4 mb-4">
                       <div className="flex items-center gap-3 mb-2">
                         <span className="text-2xl font-black text-brand-600">Ур. {levelInfo.level}</span>
                         <div className="flex-1">
-                          <div className="h-2 bg-brand-100 rounded-full overflow-hidden">
+                          <div className="h-2 bg-brand-500/25 rounded-full overflow-hidden">
                             <div
                               className="h-full bg-brand-500 rounded-full transition-all"
                               style={{ width: `${levelInfo.progress * 100}%` }}

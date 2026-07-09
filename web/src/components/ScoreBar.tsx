@@ -36,7 +36,7 @@ export default function ScoreBar({ score, maxScore, intervals, grade }: Props) {
         </span>
         <div className="flex items-center gap-2">
           {grade && (
-            <span className="text-sm font-bold px-3 py-0.5 rounded-full bg-brand-50 text-brand-700 border border-brand-200">
+            <span className="text-sm font-bold px-3 py-0.5 rounded-full bg-brand-500/15 text-brand-700 border border-brand-200">
               Оценка: {grade}
             </span>
           )}
@@ -62,7 +62,7 @@ export default function ScoreBar({ score, maxScore, intervals, grade }: Props) {
                 key={iv.grade}
                 className={`text-[11px] px-2 py-0.5 rounded-full border ${
                   grade === iv.grade
-                    ? "bg-brand-100 border-brand-400 text-brand-800 font-bold"
+                    ? "bg-brand-500/25 border-brand-400 text-brand-800 font-bold"
                     : "bg-surface-50 border-surface-200 text-surface-600"
                 }`}
               >

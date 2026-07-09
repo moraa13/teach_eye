@@ -144,14 +144,14 @@ export default function SceneCanvas({ scene, sceneIndex, onNodesChange, onAddAnn
           </button>
           <button
             onClick={() => onAddAnnotation("comment")}
-            className="text-xs px-2 py-1 rounded border border-surface-200 text-surface-600 hover:border-brand-400 hover:bg-brand-50 transition-colors"
+            className="text-xs px-2 py-1 rounded border border-surface-200 text-surface-600 hover:border-brand-400 hover:bg-brand-500/15 transition-colors"
             title="Добавить комментарий"
           >
             💬
           </button>
           <button
             onClick={() => onAddAnnotation("text")}
-            className="text-xs px-2 py-1 rounded border border-surface-200 text-surface-600 hover:border-brand-400 hover:bg-brand-50 transition-colors"
+            className="text-xs px-2 py-1 rounded border border-surface-200 text-surface-600 hover:border-brand-400 hover:bg-brand-500/15 transition-colors"
             title="Добавить текст"
           >
             🔤

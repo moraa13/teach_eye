@@ -87,7 +87,7 @@ export default function ExecutorGame({ widget, lessonRunId, sceneId, onCorrect, 
   return (
     <div className="space-y-4">
       {cfg.oge_task_number && (
-        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-50 rounded-full px-3 py-1">
+        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-500/15 rounded-full px-3 py-1">
           ОГЭ · Задание №{cfg.oge_task_number}
         </div>
       )}
@@ -101,11 +101,11 @@ export default function ExecutorGame({ widget, lessonRunId, sceneId, onCorrect, 
       </div>
 
       <div className="flex gap-2">
-        <button onClick={() => press(1)} className="flex-1 py-2.5 px-1 rounded-2xl border-2 border-brand-200 bg-white hover:bg-brand-50 active:scale-95 transition-all">
+        <button onClick={() => press(1)} className="flex-1 py-2.5 px-1 rounded-2xl border-2 border-brand-200 bg-white hover:bg-brand-500/15 active:scale-95 transition-all">
           <span className="block text-[11px] text-surface-500">команда 1</span>
           <span className="block text-sm font-semibold text-surface-900 leading-tight">{opLabel(cfg.op1)}</span>
         </button>
-        <button onClick={() => press(2)} className="flex-1 py-2.5 px-1 rounded-2xl border-2 border-brand-200 bg-white hover:bg-brand-50 active:scale-95 transition-all">
+        <button onClick={() => press(2)} className="flex-1 py-2.5 px-1 rounded-2xl border-2 border-brand-200 bg-white hover:bg-brand-500/15 active:scale-95 transition-all">
           <span className="block text-[11px] text-surface-500">команда 2</span>
           <span className="block text-sm font-semibold text-surface-900 leading-tight">{opLabel(cfg.op2)}</span>
         </button>

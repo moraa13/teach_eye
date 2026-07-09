@@ -2,13 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 
-import SceneList from "../components/lesson/SceneList";
-import SceneBoardView from "../components/lesson/SceneBoardView";
+import SceneCanvasEditor from "../components/lesson/SceneCanvasEditor";
 import PreviewArea from "../components/lesson/PreviewArea";
+import ScenePlayPreview from "../components/lesson/ScenePlayPreview";
 import BankSidebar from "../components/BankSidebar";
+import ParagraphInsertSidebar, { type ParagraphChunkInsertion } from "../components/materials/ParagraphInsertSidebar";
 import TeacherLayout from "../components/TeacherLayout";
 import { lessonApi, runApi, uploadApi } from "../api";
 import { useRosterStore } from "../stores/roster";
+import { useBoardStore } from "../stores/board";
 import {
   isLegacyFormat,
   splitLegacyBlob,
@@ -16,6 +18,8 @@ import {
   buildLessonPayloadPerScene,
   type BoardBlob,
 } from "../components/canvas/boardPersist";
+import { nextCascadeY, migrateZeroPositions, needsMigration, type ScenePreset } from "../components/lesson/sceneLayout";
+import type { TextbookTemplate } from "../components/lesson/SceneCanvasEditor";
 import type { BankTask, Lesson, LessonRun, Scene, SceneColor } from "../types";
 import type { TextBlockNodeData } from "../stores/board";
 
@@ -83,7 +87,7 @@ function LaunchPanel({
       animate={{ opacity: 1, x: 0 }}
       exit={{ opacity: 0, x: 24 }}
       transition={{ type: "spring", stiffness: 340, damping: 30 }}
-      className="absolute right-0 top-0 bottom-0 w-72 bg-white border-l border-surface-200 shadow-xl z-20 flex flex-col"
+      className="absolute right-0 top-0 bottom-0 w-72 bg-surface-50 border-l border-surface-200 shadow-xl z-20 flex flex-col"
     >
       <div className="flex items-center justify-between px-4 py-3 border-b border-surface-100">
         <h2 className="font-semibold text-surface-900 text-sm">
@@ -108,7 +112,7 @@ function LaunchPanel({
               <select
                 value={className}
                 onChange={(e) => setClassName(e.target.value)}
-                className="w-full border border-surface-200 rounded-xl px-3 py-2 text-sm bg-white focus:outline-none focus:border-brand-400 text-surface-900"
+                className="w-full border border-surface-200 rounded-xl px-3 py-2 text-sm bg-surface-50 focus:outline-none focus:border-brand-400 text-surface-900"
               >
                 <option value="">— выбери класс —</option>
                 {allClasses.map((c) => <option key={c} value={c}>{c}</option>)}
@@ -122,15 +126,15 @@ function LaunchPanel({
             <button
               onClick={launch}
               disabled={!lesson || launching}
-              className="w-full py-2.5 rounded-xl bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600 disabled:opacity-40 transition-colors"
+              className="w-full py-2.5 rounded-xl bg-brand-500 text-white text-sm font-semibold hover:bg-brand-300 shadow-glow disabled:opacity-40 transition-colors"
             >
               {launching ? "Запуск…" : "▶ Запустить урок"}
             </button>
           </>
         ) : (
           <>
-            <div className="rounded-xl bg-brand-500 p-4 text-white">
-              <p className="text-[11px] font-medium text-brand-200 mb-1 uppercase tracking-wide">Код урока</p>
+            <div className="rounded-xl bg-brand-500 p-4 text-white shadow-glow">
+              <p className="text-[11px] font-medium text-white/70 mb-1 uppercase tracking-wide">Код урока</p>
               <div className="flex items-center gap-2">
                 <p className="text-3xl font-black tracking-[0.2em] font-mono leading-none">
                   {run.access_code}
@@ -138,20 +142,20 @@ function LaunchPanel({
                 <button
                   onClick={copyCode}
                   className={`ml-auto px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                    copied ? "bg-emerald-400 text-white" : "bg-white/20 hover:bg-white/30 text-white"
+                    copied ? "bg-emerald-400 text-white" : "bg-surface-0/20 hover:bg-surface-0/30 text-white"
                   }`}
                 >
                   {copied ? "✓" : "📋"}
                 </button>
               </div>
-              <p className="text-[11px] text-brand-300 mt-2">
-                localhost:5173/student
+              <p className="text-[11px] text-white/60 mt-2">
+                {window.location.origin}/student
               </p>
             </div>
 
             <button
               onClick={() => nav(`/teacher/live/${run.id}`)}
-              className="w-full py-2.5 rounded-xl bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600 transition-colors"
+              className="w-full py-2.5 rounded-xl bg-brand-500 text-white text-sm font-semibold hover:bg-brand-300 shadow-glow transition-colors"
             >
               Открыть управление →
             </button>
@@ -174,18 +178,20 @@ export default function TeacherBoard() {
   const [searchParams] = useSearchParams();
 
   const [lesson, setLesson] = useState<Lesson | null>(null);
-  const [bankOpen, setBankOpen] = useState(false);
+  const [paragraphOpen, setParagraphOpen] = useState(false);
   const [launchOpen, setLaunchOpen] = useState(false);
   const [activeSceneIndex, setActiveSceneIndex] = useState(0);
   const [sceneBlobs, setSceneBlobs] = useState<Map<number, BoardBlob>>(new Map());
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [editTitleValue, setEditTitleValue] = useState("");
-  const [boardWidth, setBoardWidth] = useState<number | null>(null);
-  const [isResizing, setIsResizing] = useState(false);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+
+  const [undoStack, setUndoStack] = useState<Map<number, BoardBlob>[]>([]);
+  const [redoStack, setRedoStack] = useState<Map<number, BoardBlob>[]>([]);
+  const [playPreviewOpen, setPlayPreviewOpen] = useState(false);
 
   const saveTimer = useRef<number | undefined>(undefined);
-  const containerRef = useRef<HTMLDivElement>(null);
 
   // Load lesson
   useEffect(() => {
@@ -205,7 +211,9 @@ export default function TeacherBoard() {
         const blobs = new Map<number, BoardBlob>();
         loadedLesson.scenes?.forEach((scene, idx) => {
           const blob = readSceneBlob(scene);
-          if (blob) blobs.set(idx, blob);
+          if (blob) {
+            blobs.set(idx, needsMigration(blob) ? migrateZeroPositions(blob) : blob);
+          }
         });
         setSceneBlobs(blobs);
       })
@@ -258,8 +266,15 @@ export default function TeacherBoard() {
   const taskCount = currentBlob.nodes.filter((n) => n.type === "task").length;
 
   const updateBlob = useCallback(
-    (updater: (blob: BoardBlob) => BoardBlob) => {
+    (updater: (blob: BoardBlob) => BoardBlob, skipUndo = false) => {
       setSceneBlobs((prev) => {
+        if (!skipUndo) {
+          setUndoStack((stack) => {
+            const newStack = [...stack, new Map(prev)];
+            return newStack.slice(-50);
+          });
+          setRedoStack([]);
+        }
         const next = new Map(prev);
         const current = next.get(activeSceneIndex) ?? { nodes: [], edges: [] };
         next.set(activeSceneIndex, updater(current));
@@ -268,6 +283,26 @@ export default function TeacherBoard() {
     },
     [activeSceneIndex],
   );
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((stack) => {
+      if (stack.length === 0) return stack;
+      const prev = stack[stack.length - 1];
+      setRedoStack((redo) => [...redo, new Map(sceneBlobs)]);
+      setSceneBlobs(prev);
+      return stack.slice(0, -1);
+    });
+  }, [sceneBlobs]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((stack) => {
+      if (stack.length === 0) return stack;
+      const next = stack[stack.length - 1];
+      setUndoStack((undo) => [...undo, new Map(sceneBlobs)]);
+      setSceneBlobs(next);
+      return stack.slice(0, -1);
+    });
+  }, [sceneBlobs]);
 
   const handleSceneSelect = useCallback((index: number) => {
     setActiveSceneIndex(index);
@@ -290,35 +325,6 @@ export default function TeacherBoard() {
     setActiveSceneIndex(newLesson.scenes!.length - 1);
   }, [lesson]);
 
-  const handleSceneReorder = useCallback(
-    (fromIndex: number, toIndex: number) => {
-      if (!lesson?.scenes) return;
-      const scenes = [...lesson.scenes];
-      const [moved] = scenes.splice(fromIndex, 1);
-      scenes.splice(toIndex, 0, moved);
-
-      const reorderedScenes = scenes.map((s, i) => ({ ...s, order_index: i }));
-      setLesson({ ...lesson, scenes: reorderedScenes });
-
-      const newBlobs = new Map<number, BoardBlob>();
-      reorderedScenes.forEach((_, idx) => {
-        const oldIdx = idx === toIndex ? fromIndex : idx < toIndex ? idx : idx + 1;
-        const blob = sceneBlobs.get(oldIdx === fromIndex ? toIndex : oldIdx);
-        if (blob) newBlobs.set(idx, blob);
-      });
-      setSceneBlobs(newBlobs);
-
-      if (activeSceneIndex === fromIndex) {
-        setActiveSceneIndex(toIndex);
-      } else if (fromIndex < activeSceneIndex && toIndex >= activeSceneIndex) {
-        setActiveSceneIndex(activeSceneIndex - 1);
-      } else if (fromIndex > activeSceneIndex && toIndex <= activeSceneIndex) {
-        setActiveSceneIndex(activeSceneIndex + 1);
-      }
-    },
-    [lesson, sceneBlobs, activeSceneIndex],
-  );
-
   const handleSceneColorChange = useCallback(
     (index: number, color: SceneColor) => {
       if (!lesson?.scenes) return;
@@ -330,12 +336,46 @@ export default function TeacherBoard() {
     [lesson],
   );
 
+  const handleSceneTypeChange = useCallback(
+    (index: number, sceneType: string) => {
+      if (!lesson?.scenes) return;
+      const newScenes = lesson.scenes.map((s, i) =>
+        i === index ? { ...s, scene_type: sceneType } : s,
+      );
+      setLesson({ ...lesson, scenes: newScenes });
+    },
+    [lesson],
+  );
+
+  const handleSceneDelete = useCallback(
+    (index: number) => {
+      if (!lesson?.scenes || lesson.scenes.length <= 1) return;
+      const newScenes = lesson.scenes
+        .filter((_, i) => i !== index)
+        .map((s, i) => ({ ...s, order_index: i }));
+      setLesson({ ...lesson, scenes: newScenes });
+
+      const newBlobs = new Map<number, BoardBlob>();
+      let newIdx = 0;
+      for (let i = 0; i < lesson.scenes.length; i++) {
+        if (i === index) continue;
+        const b = sceneBlobs.get(i);
+        if (b) newBlobs.set(newIdx, b);
+        newIdx++;
+      }
+      setSceneBlobs(newBlobs);
+      setActiveSceneIndex((prev) => Math.max(0, Math.min(newScenes.length - 1, prev > index ? prev - 1 : prev)));
+    },
+    [lesson, sceneBlobs],
+  );
+
   const handleAddTextBlock = useCallback(() => {
     const id = generateId("text");
+    const y = nextCascadeY(sceneBlobs.get(activeSceneIndex) ?? { nodes: [], edges: [] });
     const newNode = {
       id,
       type: "text",
-      position: { x: 0, y: 0 },
+      position: { x: 40, y },
       data: { kind: "text" as const, text: "", variant: "heading" as const },
     };
 
@@ -343,14 +383,15 @@ export default function TeacherBoard() {
       nodes: [...blob.nodes, newNode],
       edges: blob.edges,
     }));
-  }, [updateBlob]);
+  }, [updateBlob, sceneBlobs, activeSceneIndex]);
 
   const handleAddNoteBlock = useCallback(() => {
     const id = generateId("text-note");
+    const y = nextCascadeY(sceneBlobs.get(activeSceneIndex) ?? { nodes: [], edges: [] });
     const newNode = {
       id,
       type: "text",
-      position: { x: 0, y: 0 },
+      position: { x: 40, y },
       data: {
         kind: "text" as const,
         text: "",
@@ -364,7 +405,84 @@ export default function TeacherBoard() {
       nodes: [...blob.nodes, newNode],
       edges: blob.edges,
     }));
-  }, [updateBlob]);
+  }, [updateBlob, sceneBlobs, activeSceneIndex]);
+
+  const handleAddTemplate = useCallback(
+    (template: TextbookTemplate) => {
+      const blob = sceneBlobs.get(activeSceneIndex) ?? { nodes: [], edges: [] };
+      const baseY = nextCascadeY(blob);
+      const newNodes = template.blocks.map((block, i) => ({
+        id: generateId(`text-${template.id}-${i}`),
+        type: "text" as const,
+        position: { x: block.offsetX, y: baseY + block.offsetY },
+        data: {
+          kind: "text" as const,
+          text: block.text,
+          variant: block.variant,
+          reveal: block.reveal ?? false,
+          reveal_delay_ms: block.reveal_delay_ms ?? 2000,
+        },
+      }));
+
+      updateBlob((b) => ({
+        nodes: [...b.nodes, ...newNodes],
+        edges: b.edges,
+      }));
+    },
+    [updateBlob, sceneBlobs, activeSceneIndex],
+  );
+
+  const handleApplyPreset = useCallback(
+    (preset: ScenePreset) => {
+      const blob = sceneBlobs.get(activeSceneIndex) ?? { nodes: [], edges: [] };
+      const baseY = nextCascadeY(blob);
+      const newNodes: typeof blob.nodes = [];
+      const textBlockIds: string[] = [];
+
+      for (const block of preset.blocks) {
+        if (block.type === "text") {
+          const nodeId = generateId(`preset-${preset.id}-${block.id}`);
+          newNodes.push({
+            id: nodeId,
+            type: "text",
+            position: { x: block.x, y: baseY + block.y },
+            data: {
+              kind: "text" as const,
+              text: block.text ?? "",
+              variant: block.variant ?? "paragraph",
+              style: block.style ?? "plain",
+              fontSize: block.fontSize ?? "md",
+              size: block.w ? { w: block.w } : undefined,
+              reveal: false,
+            },
+          });
+          textBlockIds.push(nodeId);
+        } else if (block.type === "task-slot") {
+          const nodeId = generateId(`preset-slot-${preset.id}-${block.id}`);
+          newNodes.push({
+            id: nodeId,
+            type: "text",
+            position: { x: block.x, y: baseY + block.y },
+            data: {
+              kind: "text" as const,
+              text: "\u27f5 \u043f\u0435\u0440\u0435\u0442\u0430\u0449\u0438\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0443 \u0438\u0437 \u0431\u0430\u043d\u043a\u0430",
+              variant: "paragraph" as const,
+              style: "info" as const,
+              fontSize: "sm" as const,
+              size: { w: 320 },
+              reveal: false,
+            },
+          });
+        }
+      }
+
+      updateBlob((b) => ({
+        nodes: [...b.nodes, ...newNodes],
+        edges: b.edges,
+      }));
+    },
+    [updateBlob, sceneBlobs, activeSceneIndex],
+  );
 
   const handleEditTextBlock = useCallback(
     (id: string, patch: Partial<TextBlockNodeData>) => {
@@ -389,33 +507,33 @@ export default function TeacherBoard() {
   );
 
   const handleAddTask = useCallback(
-    (task: BankTask, textBlockId?: string) => {
+    (task: BankTask, textBlockId?: string, dropPosition?: { x: number; y: number }) => {
       const id = generateId(`task-bank-${task.id}`);
 
-      // Find the last text block to attach to, or use the provided one
-      const blob = sceneBlobs.get(activeSceneIndex) ?? { nodes: [], edges: [] };
-      const textBlocks = blob.nodes.filter((n) => n.type === "text");
-      const targetTextBlockId = textBlockId ?? (textBlocks.length > 0 ? textBlocks[textBlocks.length - 1].id : undefined);
-
-      const taskCountInScene = blob.nodes.filter((n) => n.type === "task").length;
-
-      const newNode = {
-        id,
-        type: "task",
-        position: { x: 0, y: 0 },
-        data: {
-          kind: "task" as const,
-          task,
-          target: "everyone" as const,
-          order_in_scene: taskCountInScene,
-        },
-      };
-
-      const newEdges = targetTextBlockId
-        ? [...blob.edges, { id: `edge-${id}`, source: targetTextBlockId, target: id, animated: true }]
-        : blob.edges;
-
       setSceneBlobs((prev) => {
+        const blob = prev.get(activeSceneIndex) ?? { nodes: [], edges: [] };
+        const textBlocks = blob.nodes.filter((n) => n.type === "text");
+        const targetTextBlockId = textBlockId ?? (textBlocks.length > 0 ? textBlocks[textBlocks.length - 1].id : undefined);
+        const taskCountInScene = blob.nodes.filter((n) => n.type === "task").length;
+        const y = dropPosition?.y ?? nextCascadeY(blob);
+        const x = dropPosition?.x ?? 500;
+
+        const newNode = {
+          id,
+          type: "task",
+          position: { x, y },
+          data: {
+            kind: "task" as const,
+            task,
+            target: "everyone" as const,
+            order_in_scene: taskCountInScene,
+          },
+        };
+
+        const newEdges = targetTextBlockId
+          ? [...blob.edges, { id: `edge-${id}`, source: targetTextBlockId, target: id, animated: true }]
+          : blob.edges;
+
         const next = new Map(prev);
         next.set(activeSceneIndex, {
           nodes: [...blob.nodes, newNode],
@@ -424,7 +542,7 @@ export default function TeacherBoard() {
         return next;
       });
     },
-    [activeSceneIndex, sceneBlobs],
+    [activeSceneIndex],
   );
 
   const handleDeleteTask = useCallback(
@@ -432,20 +550,6 @@ export default function TeacherBoard() {
       updateBlob((blob) => ({
         nodes: blob.nodes.filter((n) => n.id !== id),
         edges: blob.edges.filter((e) => e.target !== id),
-      }));
-    },
-    [updateBlob],
-  );
-
-  const handleEditTask = useCallback(
-    (id: string, patch: Record<string, unknown>) => {
-      updateBlob((blob) => ({
-        nodes: blob.nodes.map((n) =>
-          n.id === id && n.type === "task"
-            ? { ...n, data: { ...n.data, ...patch } }
-            : n,
-        ),
-        edges: blob.edges,
       }));
     },
     [updateBlob],
@@ -462,26 +566,29 @@ export default function TeacherBoard() {
     }));
   }, [updateBlob]);
 
-  const handleUploadImage = useCallback(async (file: Blob, attachToBlockId?: string) => {
+  const handleUploadImage = useCallback(async (file: Blob, attachToBlockId?: string, dropPosition?: { x: number; y: number }) => {
     try {
       const result = await uploadApi.image(file);
       const imgId = generateId("img");
-      const newNode = {
-        id: imgId,
-        type: "image",
-        position: { x: 0, y: 0 },
-        data: { kind: "image" as const, url: result.url },
-      };
-
-      const blob = sceneBlobs.get(activeSceneIndex) ?? { nodes: [], edges: [] };
-      const textBlocks = blob.nodes.filter((n) => n.type === "text");
-      const targetId = attachToBlockId ?? (textBlocks.length > 0 ? textBlocks[textBlocks.length - 1].id : undefined);
-
-      const newEdges = targetId
-        ? [...blob.edges, { id: `edge-img-${imgId}`, source: targetId, target: imgId }]
-        : blob.edges;
 
       setSceneBlobs((prev) => {
+        const blob = prev.get(activeSceneIndex) ?? { nodes: [], edges: [] };
+        const textBlocks = blob.nodes.filter((n) => n.type === "text");
+        const targetId = attachToBlockId ?? (textBlocks.length > 0 ? textBlocks[textBlocks.length - 1].id : undefined);
+        const y = dropPosition?.y ?? nextCascadeY(blob);
+        const x = dropPosition?.x ?? 40;
+
+        const newNode = {
+          id: imgId,
+          type: "image",
+          position: { x, y },
+          data: { kind: "image" as const, url: result.url },
+        };
+
+        const newEdges = targetId
+          ? [...blob.edges, { id: `edge-img-${imgId}`, source: targetId, target: imgId }]
+          : blob.edges;
+
         const next = new Map(prev);
         next.set(activeSceneIndex, {
           nodes: [...blob.nodes, newNode],
@@ -492,7 +599,7 @@ export default function TeacherBoard() {
     } catch {
       /* ignore upload errors */
     }
-  }, [activeSceneIndex, sceneBlobs]);
+  }, [activeSceneIndex]);
 
   const handleDeleteImage = useCallback((id: string) => {
     updateBlob((blob) => ({
@@ -501,36 +608,175 @@ export default function TeacherBoard() {
     }));
   }, [updateBlob]);
 
-  const handleReorderBlocks = useCallback((fromIndex: number, toIndex: number) => {
-    if (fromIndex === toIndex) return;
-    updateBlob((blob) => {
-      const textNodes = blob.nodes.filter((n) => n.type === "text");
-      const otherNodes = blob.nodes.filter((n) => n.type !== "text");
-      if (fromIndex >= textNodes.length || toIndex >= textNodes.length) return blob;
-      const [moved] = textNodes.splice(fromIndex, 1);
-      textNodes.splice(toIndex, 0, moved);
-      return { nodes: [...textNodes, ...otherNodes], edges: blob.edges };
-    });
+  const handleInsertParagraphChunk = useCallback(
+    (insertion: ParagraphChunkInsertion, chunkId: number) => {
+      // Все три ветки (text/image/task) кладём в ОДНУ мутацию blob — это гарантирует, что
+      // подряд вставленные чанки не накладываются друг на друга по Y: каскад считается от
+      // только что обновлённого blob, а не от прошлого снапшота React state.
+      setSceneBlobs((prev) => {
+        const blob = prev.get(activeSceneIndex) ?? { nodes: [], edges: [] };
+        const y = nextCascadeY(blob);
+        const baseId = `chunk-${chunkId}-${generateId("ins").slice(-6)}`;
+        let newNode;
+        if (insertion.kind === "text") {
+          newNode = {
+            id: baseId,
+            type: "text",
+            position: { x: insertion.x, y },
+            data: {
+              kind: "text" as const,
+              text: insertion.text,
+              variant: insertion.variant,
+              style: insertion.style,
+              size: { w: insertion.width },
+            },
+          };
+        } else if (insertion.kind === "image") {
+          newNode = {
+            id: baseId,
+            type: "image",
+            position: { x: insertion.x, y },
+            data: {
+              kind: "image" as const,
+              url: insertion.url,
+              caption: insertion.caption || undefined,
+              size: { w: insertion.width },
+            },
+          };
+        } else if (insertion.kind === "table") {
+          newNode = {
+            id: baseId,
+            type: "table",
+            position: { x: insertion.x, y },
+            data: {
+              kind: "table" as const,
+              headers: insertion.headers,
+              rows: insertion.rows,
+              caption: insertion.caption || undefined,
+              variant: insertion.variant,
+              size: { w: insertion.width },
+            },
+          };
+        } else if (insertion.kind === "code") {
+          newNode = {
+            id: baseId,
+            type: "code",
+            position: { x: insertion.x, y },
+            data: {
+              kind: "code" as const,
+              code: insertion.code,
+              lang: insertion.lang || undefined,
+              caption: insertion.caption || undefined,
+              size: { w: insertion.width },
+            },
+          };
+        } else {
+          const taskCountInScene = blob.nodes.filter((n) => n.type === "task").length;
+          newNode = {
+            id: baseId,
+            type: "task",
+            position: { x: insertion.x, y },
+            data: {
+              kind: "task" as const,
+              task: insertion.task,
+              target: "everyone" as const,
+              order_in_scene: taskCountInScene,
+            },
+          };
+        }
+        const next = new Map(prev);
+        next.set(activeSceneIndex, {
+          nodes: [...blob.nodes, newNode],
+          edges: blob.edges,
+        });
+        return next;
+      });
+    },
+    [activeSceneIndex],
+  );
+
+  const handleUpdateNodePosition = useCallback((nodeId: string, x: number, y: number) => {
+    updateBlob((blob) => ({
+      nodes: blob.nodes.map((n) =>
+        n.id === nodeId ? { ...n, position: { x, y } } : n,
+      ),
+      edges: blob.edges,
+    }));
   }, [updateBlob]);
 
-  const handleMoveTask = useCallback((taskId: string, toTextBlockId: string | null) => {
-    updateBlob((blob) => {
-      const newEdges = blob.edges.filter((e) => e.target !== taskId);
-      if (toTextBlockId) {
-        newEdges.push({ id: `edge-${taskId}-${Date.now()}`, source: toTextBlockId, target: taskId });
-      }
-      return { nodes: blob.nodes, edges: newEdges };
-    });
+  const handleSelectNode = useCallback((nodeId: string | null) => {
+    setSelectedNodeId(nodeId);
+  }, []);
+
+  const handleDeleteNode = useCallback((nodeId: string) => {
+    updateBlob((blob) => ({
+      nodes: blob.nodes.filter((n) => n.id !== nodeId),
+      edges: blob.edges.filter((e) => e.source !== nodeId && e.target !== nodeId),
+    }));
+    setSelectedNodeId(null);
   }, [updateBlob]);
 
-  const handleMoveImage = useCallback((imageId: string, toTextBlockId: string | null) => {
+  const handleDuplicateNode = useCallback((nodeId: string) => {
     updateBlob((blob) => {
-      const newEdges = blob.edges.filter((e) => e.target !== imageId);
-      if (toTextBlockId) {
-        newEdges.push({ id: `edge-${imageId}-${Date.now()}`, source: toTextBlockId, target: imageId });
-      }
-      return { nodes: blob.nodes, edges: newEdges };
+      const node = blob.nodes.find((n) => n.id === nodeId);
+      if (!node) return blob;
+      const newId = generateId(node.type ?? "node");
+      const newNode = {
+        ...node,
+        id: newId,
+        position: {
+          x: (node.position?.x ?? 0) + 24,
+          y: (node.position?.y ?? 0) + 24,
+        },
+      };
+      return {
+        nodes: [...blob.nodes, newNode],
+        edges: blob.edges,
+      };
     });
+    setSelectedNodeId(null);
+  }, [updateBlob]);
+
+  const handleMoveNode = useCallback((nodeId: string, dx: number, dy: number) => {
+    updateBlob((blob) => ({
+      nodes: blob.nodes.map((n) =>
+        n.id === nodeId
+          ? {
+              ...n,
+              position: {
+                x: (n.position?.x ?? 0) + dx,
+                y: (n.position?.y ?? 0) + dy,
+              },
+            }
+          : n,
+      ),
+      edges: blob.edges,
+    }));
+  }, [updateBlob]);
+
+  const handleResizeNode = useCallback((nodeId: string, w: number, h?: number) => {
+    updateBlob((blob) => ({
+      nodes: blob.nodes.map((n) =>
+        n.id === nodeId
+          ? { ...n, data: { ...n.data, size: { w, ...(h != null ? { h } : {}) } } }
+          : n,
+      ),
+      edges: blob.edges,
+    }));
+  }, [updateBlob]);
+
+  const handleAddComment = useCallback((x: number, y: number) => {
+    const id = generateId("comment");
+    updateBlob((blob) => ({
+      nodes: [...blob.nodes, {
+        id,
+        type: "note",
+        position: { x, y },
+        data: { kind: "comment" as const, text: "", color: "yellow" },
+      }],
+      edges: blob.edges,
+    }));
+    setSelectedNodeId(id);
   }, [updateBlob]);
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -538,20 +784,82 @@ export default function TeacherBoard() {
     e.dataTransfer.dropEffect = "copy";
   }, []);
 
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      if (target.tagName === "TEXTAREA" || target.tagName === "INPUT") return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === "y" || (e.key === "z" && e.shiftKey))) {
+        e.preventDefault();
+        handleRedo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "d" && selectedNodeId) {
+        e.preventDefault();
+        handleDuplicateNode(selectedNodeId);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "c" && selectedNodeId) {
+        e.preventDefault();
+        const node = currentBlob.nodes.find((n) => n.id === selectedNodeId);
+        if (node) {
+          useBoardStore.getState().setClipboard([node.data as any]);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "v") {
+        e.preventDefault();
+        const clipboard = useBoardStore.getState().clipboard;
+        if (clipboard.length > 0) {
+          const id = generateId("paste");
+          const data = clipboard[0];
+          updateBlob((blob) => ({
+            nodes: [...blob.nodes, {
+              id,
+              type: data.kind === "task" ? "task" : data.kind === "image" ? "image" : "text",
+              position: { x: 100, y: 100 },
+              data,
+            }],
+            edges: blob.edges,
+          }));
+          setSelectedNodeId(id);
+        }
+      } else if (selectedNodeId) {
+        const step = e.shiftKey ? 1 : 8;
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          handleMoveNode(selectedNodeId, -step, 0);
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          handleMoveNode(selectedNodeId, step, 0);
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          handleMoveNode(selectedNodeId, 0, -step);
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          handleMoveNode(selectedNodeId, 0, step);
+        }
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [handleUndo, handleRedo, handleDuplicateNode, handleMoveNode, selectedNodeId]);
+
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
       e.preventDefault();
+      const target = e.currentTarget as HTMLElement;
+      const rect = target.getBoundingClientRect();
+      const x = Math.round(e.clientX - rect.left);
+      const y = Math.round(e.clientY - rect.top);
       const raw = e.dataTransfer.getData("application/teacheye-task");
       if (raw) {
         const task = JSON.parse(raw) as BankTask;
-        handleAddTask(task);
+        handleAddTask(task, undefined, { x, y });
         return;
       }
       const files = e.dataTransfer.files;
       if (files.length > 0) {
         const file = files[0];
         if (file.type.startsWith("image/")) {
-          handleUploadImage(file);
+          handleUploadImage(file, undefined, { x, y });
         }
       }
     },
@@ -577,35 +885,15 @@ export default function TeacherBoard() {
     return () => document.removeEventListener("paste", handlePaste);
   }, [handleUploadImage]);
 
-  const handleResizeStart = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    setIsResizing(true);
-
-    const startX = e.clientX;
-    const startWidth = containerRef.current?.querySelector("[data-board]")?.getBoundingClientRect().width ?? 0;
-
-    function handleMouseMove(e: MouseEvent) {
-      const delta = e.clientX - startX;
-      const newWidth = Math.max(300, Math.min(startWidth + delta, window.innerWidth * 0.6));
-      setBoardWidth(newWidth);
-    }
-
-    function handleMouseUp() {
-      setIsResizing(false);
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", handleMouseUp);
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-    }
-
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", handleMouseUp);
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-  }, []);
-
   const actions = (
     <>
+      <button
+        onClick={() => nav("/teacher/materials")}
+        className="text-sm font-medium px-3 py-1.5 rounded-lg border border-surface-200 text-surface-700 hover:border-brand-400 transition-colors"
+      >
+        📖 Из материалов
+      </button>
+
       <button
         onClick={() => nav("/teacher/library")}
         className="text-sm font-medium px-3 py-1.5 rounded-lg border border-surface-200 text-surface-700 hover:border-brand-400 transition-colors"
@@ -615,27 +903,17 @@ export default function TeacherBoard() {
 
       {lesson && (
         <button
-          onClick={() => { setBankOpen(false); setLaunchOpen((v) => !v); }}
-          className={`text-sm font-medium px-3 py-1.5 rounded-lg border transition-colors ${
+          onClick={() => setLaunchOpen((v) => !v)}
+          className={`text-sm font-semibold tracking-wide px-3 py-1.5 rounded-lg border transition-all ${
             launchOpen
-              ? "bg-brand-50 border-brand-400 text-brand-600"
-              : "border-surface-200 text-surface-700 hover:border-brand-400"
+              ? "bg-brand-500 border-brand-500 text-white shadow-glow"
+              : "bg-brand-500 border-brand-500 text-white hover:bg-brand-300 shadow-glow"
           }`}
         >
           ▶ Запустить
         </button>
       )}
 
-      <button
-        onClick={() => { setLaunchOpen(false); setBankOpen((v) => !v); }}
-        className={`text-sm font-medium px-3 py-1.5 rounded-lg border transition-colors ${
-          bankOpen
-            ? "bg-brand-50 border-brand-400 text-brand-600"
-            : "border-surface-200 text-surface-700 hover:border-brand-400"
-        }`}
-      >
-        📋 Задания
-      </button>
     </>
   );
 
@@ -663,7 +941,7 @@ export default function TeacherBoard() {
 
   return (
     <TeacherLayout title={titleElement} actions={actions}>
-      <div className="h-full flex" ref={containerRef}>
+      <div className="h-full flex">
         {!lesson ? (
           <div className="flex-1 flex items-center justify-center">
             <motion.div
@@ -675,7 +953,7 @@ export default function TeacherBoard() {
               <p className="text-surface-700 font-semibold text-lg">Урок не выбран</p>
               <button
                 onClick={() => nav("/teacher/library")}
-                className="px-4 py-2 rounded-xl bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600 transition-colors"
+                className="px-4 py-2 rounded-xl bg-brand-500 text-white text-sm font-semibold hover:bg-brand-300 shadow-glow transition-colors"
               >
                 Открыть библиотеку
               </button>
@@ -683,61 +961,73 @@ export default function TeacherBoard() {
           </div>
         ) : (
           <>
-            <SceneList
-              scenes={lesson.scenes ?? []}
-              activeIndex={activeSceneIndex}
-              onSelect={handleSceneSelect}
-              onAdd={handleSceneAdd}
-              onReorder={handleSceneReorder}
-              onColorChange={handleSceneColorChange}
+            <BankSidebar
+              docked
+              open
+              onClose={() => {}}
+              onAddTask={handleAddTask}
+              sceneColor={activeScene?.color}
+              onDeleteTasks={handleDeleteAllTasks}
+              taskCount={taskCount}
             />
 
-            <SceneBoardView
+            <SceneCanvasEditor
               scene={activeScene}
               sceneIndex={activeSceneIndex}
+              totalScenes={lesson.scenes?.length ?? 0}
+              onPrevScene={() => handleSceneSelect(Math.max(0, activeSceneIndex - 1))}
+              onNextScene={() => handleSceneSelect(Math.min((lesson.scenes?.length ?? 1) - 1, activeSceneIndex + 1))}
+              onAddScene={handleSceneAdd}
+              onChangeSceneColor={(color) => handleSceneColorChange(activeSceneIndex, color)}
+              onChangeSceneType={(t) => handleSceneTypeChange(activeSceneIndex, t)}
+              onDeleteScene={(lesson.scenes?.length ?? 0) > 1 ? () => handleSceneDelete(activeSceneIndex) : undefined}
               blob={currentBlob}
               sceneColor={activeScene?.color}
-              boardWidth={boardWidth ?? undefined}
+              selectedNodeId={selectedNodeId}
+              canUndo={undoStack.length > 0}
+              canRedo={redoStack.length > 0}
               onAddTextBlock={handleAddTextBlock}
               onAddNoteBlock={handleAddNoteBlock}
+              onAddTemplate={handleAddTemplate}
               onEditTextBlock={handleEditTextBlock}
               onDeleteTextBlock={handleDeleteTextBlock}
               onAddTask={handleAddTask}
               onDeleteTask={handleDeleteTask}
-              onEditTask={handleEditTask}
               onDeleteImage={handleDeleteImage}
-              onReorderBlocks={handleReorderBlocks}
-              onMoveTask={handleMoveTask}
-              onMoveImage={handleMoveImage}
+              onDeleteNode={handleDeleteNode}
+              onUploadImage={handleUploadImage}
+              onUpdateNodePosition={handleUpdateNodePosition}
+              onResizeNode={handleResizeNode}
+              onAddComment={handleAddComment}
+              onSelectNode={handleSelectNode}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onToggleParagraph={() => { setLaunchOpen(false); setParagraphOpen((v) => !v); }}
+              paragraphOpen={paragraphOpen}
+              onPlayPreview={() => setPlayPreviewOpen(true)}
+              onApplyPreset={handleApplyPreset}
               onDragOver={handleDragOver}
               onDrop={handleDrop}
             />
-
-            <div
-              className={`w-1 flex-shrink-0 cursor-col-resize relative group ${isResizing ? "bg-brand-400" : "bg-transparent"}`}
-              onMouseDown={handleResizeStart}
-            >
-              <div className="absolute inset-y-0 -left-1 -right-1 group-hover:bg-brand-100/30 transition-colors" />
-              <div className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1 h-8 rounded-full transition-all ${
-                isResizing ? "bg-brand-500 h-12" : "bg-surface-300 group-hover:bg-brand-400 group-hover:h-10"
-              }`} />
-            </div>
 
             <PreviewArea
               blob={currentBlob}
               sceneTitle={activeScene?.title}
               sceneIndex={activeSceneIndex}
+              selectedNodeId={selectedNodeId}
+              onSelectNode={handleSelectNode}
+              onDoubleClickNode={(nodeId) => {
+                setSelectedNodeId(nodeId);
+              }}
+              onAddComment={handleAddComment}
             />
 
             <AnimatePresence>
-              {bankOpen && (
-                <BankSidebar
-                  open={bankOpen}
-                  onClose={() => setBankOpen(false)}
-                  onAddTask={handleAddTask}
-                  sceneColor={activeScene?.color}
-                  onDeleteTasks={handleDeleteAllTasks}
-                  taskCount={taskCount}
+              {paragraphOpen && (
+                <ParagraphInsertSidebar
+                  open={paragraphOpen}
+                  onClose={() => setParagraphOpen(false)}
+                  onInsert={handleInsertParagraphChunk}
                 />
               )}
             </AnimatePresence>
@@ -745,6 +1035,16 @@ export default function TeacherBoard() {
             <AnimatePresence>
               {launchOpen && (
                 <LaunchPanel lesson={lesson} onClose={() => setLaunchOpen(false)} />
+              )}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {playPreviewOpen && (
+                <ScenePlayPreview
+                  blob={currentBlob}
+                  sceneTitle={activeScene?.title}
+                  onClose={() => setPlayPreviewOpen(false)}
+                />
               )}
             </AnimatePresence>
           </>

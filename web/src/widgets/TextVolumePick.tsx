@@ -45,16 +45,25 @@ export default function TextVolumePick({ widget, lessonRunId, sceneId, onCorrect
   return (
     <div className="space-y-4">
       {cfg.oge_task_number && (
-        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-50 rounded-full px-3 py-1">
+        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-500/15 rounded-full px-3 py-1">
           ОГЭ · Задание №{cfg.oge_task_number}
         </div>
       )}
 
-      <p className="text-sm text-surface-800 leading-relaxed">
-        Текст в кодировке <b>{cfg.encoding}</b> ({cfg.bits_per_char} бит на символ). Одно слово
-        вычеркнули вместе с запятой и пробелом — размер уменьшился на <b>{cfg.delta_bytes}</b> байт.
-      </p>
-      <p className="text-sm font-medium text-surface-900">Какое слово вычеркнули?</p>
+      <div className="space-y-2">
+        <p className="text-sm text-surface-800 leading-relaxed">
+          В кодировке <b>{cfg.encoding}</b> каждый символ кодируется <b>{cfg.bits_per_char}</b> битами.
+          В текстовом документе записан список:
+        </p>
+        <p className="text-base font-semibold text-surface-900 bg-surface-50 rounded-lg px-3 py-2 inline-block">
+          «{words.join(", ")}»
+        </p>
+        <p className="text-sm text-surface-800 leading-relaxed">
+          Из текста вычеркнули одно слово вместе с запятой и пробелом, идущими после него.
+          При этом информационный объём текста уменьшился на <b>{cfg.delta_bytes}</b> байт.
+        </p>
+      </div>
+      <p className="text-sm font-medium text-surface-900">Какое слово было вычеркнуто?</p>
 
       <div className="flex flex-wrap gap-2">
         {words.map((w) => (

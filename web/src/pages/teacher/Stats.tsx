@@ -1,5 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useMemo } from "react";
 import { AnimatePresence, motion } from "framer-motion";
+import {
+  useReactTable,
+  getCoreRowModel,
+  getSortedRowModel,
+  flexRender,
+  createColumnHelper,
+  type SortingState,
+} from "@tanstack/react-table";
 import TeacherLayout from "../../components/TeacherLayout";
 import StudentStatsView from "../../components/StudentStatsView";
 import ScoreBar from "../../components/ScoreBar";
@@ -121,7 +129,7 @@ function ScoreConfigEditor({
           <p className="text-xs font-semibold text-surface-900">Интервалы оценок</p>
           <button
             onClick={addInterval}
-            className="text-xs px-2 py-1 rounded-lg bg-brand-50 text-brand-700 hover:bg-brand-100"
+            className="text-xs px-2 py-1 rounded-lg bg-brand-500/15 text-brand-700 hover:bg-brand-500/25"
           >
             + Добавить
           </button>
@@ -251,6 +259,110 @@ export default function TeacherStats() {
     .slice()
     .sort((a, b) => Number(b.at_risk) - Number(a.at_risk) || a.accuracy - b.accuracy);
 
+  // TanStack Table for student list
+  const [sorting, setSorting] = useState<SortingState>([]);
+  const columnHelper = createColumnHelper<TeacherStudentRow>();
+
+  const columns = useMemo(() => [
+    columnHelper.accessor("name", {
+      header: "Ученик",
+      cell: (info) => {
+        const s = info.row.original;
+        return (
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-full bg-brand-500/25 flex items-center justify-center text-brand-600 font-bold text-sm shrink-0">
+              {s.name.slice(0, 1).toUpperCase()}
+            </div>
+            <div className="min-w-0">
+              <p className="font-medium text-surface-900 truncate">{s.name}</p>
+              <p className="text-xs text-surface-700">{s.class_name}</p>
+            </div>
+          </div>
+        );
+      },
+    }),
+    columnHelper.accessor("attempts", {
+      header: "Решений",
+      cell: (info) => <span className="text-sm text-surface-900">{info.getValue()}</span>,
+    }),
+    columnHelper.accessor("total_score", {
+      header: "Баллы",
+      cell: (info) => {
+        const score = info.getValue();
+        return (
+          <div className="w-20">
+            <p className="text-[10px] text-surface-700 text-right mb-0.5">{score.toFixed(1)}б</p>
+            <div className="h-1.5 rounded-full bg-surface-100 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-brand-400"
+                style={{ width: `${maxScore > 0 ? Math.min((score / maxScore) * 100, 100) : 0}%` }}
+              />
+            </div>
+          </div>
+        );
+      },
+    }),
+    columnHelper.accessor("accuracy", {
+      header: "Верность",
+      cell: (info) => {
+        const acc = info.getValue();
+        return (
+          <div className="w-24">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-[11px] text-surface-700">{pct(acc)}</span>
+            </div>
+            <div className="h-2 rounded-full bg-surface-100 overflow-hidden">
+              <div className={`h-full rounded-full ${accBar(acc)}`} style={{ width: pct(acc) }} />
+            </div>
+          </div>
+        );
+      },
+    }),
+    columnHelper.display({
+      id: "grade",
+      header: "Оценка",
+      cell: (info) => {
+        const s = info.row.original;
+        const activeConfig = configs[0];
+        const grade = activeConfig
+          ? (activeConfig.intervals
+              .slice()
+              .sort((a, b) => b.min_score - a.min_score)
+              .find((iv) => s.total_score >= iv.min_score)?.grade ?? null)
+          : null;
+        return grade ? (
+          <span className="text-sm font-bold px-2.5 py-0.5 rounded-full bg-brand-500/15 text-brand-700 border border-brand-200">
+            {grade}
+          </span>
+        ) : null;
+      },
+    }),
+    columnHelper.display({
+      id: "risk",
+      header: "",
+      cell: (info) => {
+        const s = info.row.original;
+        return s.at_risk ? (
+          <span className="text-[11px] px-2 py-0.5 rounded-full bg-rose-50 text-rose-700">риск</span>
+        ) : null;
+      },
+    }),
+    columnHelper.display({
+      id: "actions",
+      header: "",
+      cell: () => <span className="text-brand-400">→</span>,
+    }),
+  ], [configs, maxScore]);
+
+  const table = useReactTable({
+    data: students,
+    columns,
+    state: { sorting },
+    onSortingChange: setSorting,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+  });
+
   return (
     <TeacherLayout
       title="Статистика"
@@ -287,7 +399,7 @@ export default function TeacherStats() {
           </button>
           <button
             onClick={() => setShowConfigEditor((v) => !v)}
-            className="px-3 py-1.5 rounded-xl border border-brand-200 bg-brand-50 text-brand-700 text-sm font-medium hover:bg-brand-100"
+            className="px-3 py-1.5 rounded-xl border border-brand-200 bg-brand-500/15 text-brand-700 text-sm font-medium hover:bg-brand-500/25"
           >
             Разбалловка
           </button>
@@ -302,7 +414,7 @@ export default function TeacherStats() {
               initial={{ opacity: 0, y: -12 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -12 }}
-              className="rounded-2xl border border-brand-200 bg-brand-50/40 p-5 shadow-card"
+              className="rounded-2xl border border-brand-200 bg-brand-500/15/40 p-5 shadow-card"
             >
               <div className="flex items-center justify-between mb-4">
                 <h3 className="text-sm font-semibold text-surface-900">Настройка разбалловки</h3>
@@ -386,69 +498,44 @@ export default function TeacherStats() {
                   В этом классе пока нет учеников.
                 </p>
               ) : (
-                <div className="space-y-2">
-                  {students.map((s) => {
-                    const activeConfig = configs[0];
-                    const grade = activeConfig
-                      ? (activeConfig.intervals
-                          .slice()
-                          .sort((a, b) => b.min_score - a.min_score)
-                          .find((iv) => s.total_score >= iv.min_score)?.grade ?? null)
-                      : null;
-                    return (
-                      <button
-                        key={s.id}
-                        onClick={() => openDrill(s)}
-                        className="w-full flex items-center gap-3 rounded-2xl border border-surface-200 bg-white px-4 py-3 shadow-card hover:border-brand-400 hover:shadow-card-hover transition-all text-left"
-                      >
-                        <div className="w-9 h-9 rounded-full bg-brand-100 flex items-center justify-center text-brand-600 font-bold text-sm shrink-0">
-                          {s.name.slice(0, 1).toUpperCase()}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <p className="font-medium text-surface-900 truncate">{s.name}</p>
-                          <p className="text-xs text-surface-700">
-                            {s.class_name} · {s.attempts} решений · {s.total_score.toFixed(2)} б.
-                          </p>
-                        </div>
-                        {grade && (
-                          <span className="text-sm font-bold px-2.5 py-0.5 rounded-full bg-brand-50 text-brand-700 border border-brand-200 shrink-0">
-                            {grade}
-                          </span>
-                        )}
-                        {s.at_risk && (
-                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 shrink-0">
-                            риск
-                          </span>
-                        )}
-                        <div className="w-24 shrink-0">
-                          <div className="flex items-center justify-between mb-1">
-                            <span className="text-[11px] text-surface-700">{pct(s.accuracy)}</span>
-                          </div>
-                          <div className="h-2 rounded-full bg-surface-100 overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${accBar(s.accuracy)}`}
-                              style={{ width: pct(s.accuracy) }}
-                            />
-                          </div>
-                        </div>
-
-                        {/* Score progress mini-bar */}
-                        {maxScore > 0 && (
-                          <div className="w-16 shrink-0">
-                            <p className="text-[10px] text-surface-700 text-right mb-0.5">{s.total_score.toFixed(1)}б</p>
-                            <div className="h-1.5 rounded-full bg-surface-100 overflow-hidden">
-                              <div
-                                className="h-full rounded-full bg-brand-400"
-                                style={{ width: `${Math.min((s.total_score / maxScore) * 100, 100)}%` }}
-                              />
-                            </div>
-                          </div>
-                        )}
-
-                        <span className="text-brand-400 shrink-0">→</span>
-                      </button>
-                    );
-                  })}
+                <div className="bg-white rounded-2xl border border-surface-200 overflow-hidden shadow-card">
+                  <table className="w-full">
+                    <thead className="bg-surface-50 border-b border-surface-200">
+                      {table.getHeaderGroups().map((headerGroup) => (
+                        <tr key={headerGroup.id}>
+                          {headerGroup.headers.map((header) => (
+                            <th
+                              key={header.id}
+                              className="px-4 py-3 text-left text-xs font-semibold text-surface-700 uppercase tracking-wide cursor-pointer hover:bg-surface-100 transition-colors"
+                              onClick={header.column.getToggleSortingHandler()}
+                            >
+                              <div className="flex items-center gap-1">
+                                {header.isPlaceholder
+                                  ? null
+                                  : flexRender(header.column.columnDef.header, header.getContext())}
+                                {{ asc: " ↑", desc: " ↓" }[header.column.getIsSorted() as string] ?? null}
+                              </div>
+                            </th>
+                          ))}
+                        </tr>
+                      ))}
+                    </thead>
+                    <tbody>
+                      {table.getRowModel().rows.map((row) => (
+                        <tr
+                          key={row.id}
+                          onClick={() => openDrill(row.original)}
+                          className="border-b border-surface-100 last:border-b-0 hover:bg-brand-500/15/30 cursor-pointer transition-colors"
+                        >
+                          {row.getVisibleCells().map((cell) => (
+                            <td key={cell.id} className="px-4 py-3">
+                              {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>

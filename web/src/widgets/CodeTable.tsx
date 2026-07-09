@@ -24,7 +24,7 @@ export default function CodeTable({ widget, lessonRunId, sceneId, onCorrect, onW
   const codes = cfg.codes ?? {};
   const direction = cfg.direction ?? "decode";
   const letters = useMemo(() => Object.keys(codes), [codes]);
-  const palette = direction === "encode" ? ["0", "1"] : letters;
+  const palette = letters;
 
   const [placed, setPlaced] = useState<string[]>([]);
   const { state, phrase, submit, reset } = useGrade(cfg.task_id, {
@@ -55,7 +55,7 @@ export default function CodeTable({ widget, lessonRunId, sceneId, onCorrect, onW
   return (
     <div className="space-y-4">
       {cfg.oge_task_number && (
-        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-50 rounded-full px-3 py-1">
+        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-500/15 rounded-full px-3 py-1">
           ОГЭ · Задание №{cfg.oge_task_number}
         </div>
       )}
@@ -126,7 +126,7 @@ export default function CodeTable({ widget, lessonRunId, sceneId, onCorrect, onW
             className="px-3 py-2 rounded-xl border-2 border-surface-200 bg-white hover:border-brand-300 font-mono text-sm text-surface-900 cursor-grab active:cursor-grabbing"
           >
             {tok}
-            {direction === "decode" && <span className="text-[11px] text-surface-500"> ({codes[tok]})</span>}
+            <span className="text-[11px] text-surface-500"> ({codes[tok]})</span>
           </button>
         ))}
       </div>

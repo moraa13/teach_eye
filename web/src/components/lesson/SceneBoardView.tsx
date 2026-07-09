@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import type { Scene, SceneColor, BankTask } from "../../types";
 import type { BoardBlob } from "../canvas/boardPersist";
@@ -44,6 +44,7 @@ type Props = {
   blob: BoardBlob;
   sceneColor?: SceneColor;
   boardWidth?: number;
+  bankOpen?: boolean;
   onAddTextBlock: () => void;
   onAddNoteBlock?: () => void;
   onEditTextBlock: (id: string, patch: Partial<TextBlockNodeData>) => void;
@@ -52,9 +53,11 @@ type Props = {
   onDeleteTask: (id: string) => void;
   onEditTask: (id: string, patch: Record<string, unknown>) => void;
   onDeleteImage?: (id: string) => void;
+  onUploadImage?: (file: Blob, attachToBlockId?: string) => void;
   onReorderBlocks?: (fromIndex: number, toIndex: number) => void;
   onMoveTask?: (taskId: string, toTextBlockId: string | null) => void;
   onMoveImage?: (imageId: string, toTextBlockId: string | null) => void;
+  onToggleBank?: () => void;
   onDragOver: (e: React.DragEvent) => void;
   onDrop: (e: React.DragEvent) => void;
 };
@@ -65,6 +68,7 @@ export default function SceneBoardView({
   blob,
   sceneColor,
   boardWidth,
+  bankOpen,
   onEditTextBlock,
   onDeleteTextBlock,
   onDeleteTask,
@@ -72,6 +76,8 @@ export default function SceneBoardView({
   onDeleteImage,
   onAddTextBlock,
   onAddNoteBlock,
+  onUploadImage,
+  onToggleBank,
   onDragOver,
   onDrop,
   onReorderBlocks,
@@ -83,6 +89,8 @@ export default function SceneBoardView({
   const [dragReorderIdx, setDragReorderIdx] = useState<number | null>(null);
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
   const [draggingImageId, setDraggingImageId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"text" | "note" | "image">("text");
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const colorDef = getSceneColorDef(sceneColor);
 
@@ -282,7 +290,7 @@ export default function SceneBoardView({
         <div
           draggable
           onDragStart={(e) => handleTaskDragStart(e as unknown as React.DragEvent, task.id)}
-          className={`group/task relative p-2 rounded-lg border border-surface-200 bg-white hover:shadow-sm transition-all ${
+          className={`group/task relative p-2 rounded-lg border border-surface-200 bg-surface-50 hover:shadow-sm transition-all ${
             draggingTaskId === task.id ? "opacity-50" : ""
           }`}
           style={{ cursor: "grab" }}
@@ -307,7 +315,7 @@ export default function SceneBoardView({
             {showLayoutPicker && (
               <button
                 onClick={(e) => { e.stopPropagation(); setPickerOpen(!pickerOpen); }}
-                className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-surface-100 text-surface-500 hover:text-brand-500 hover:bg-brand-50 transition-colors"
+                className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-surface-100 text-surface-500 hover:text-brand-500 hover:bg-brand-500/15 transition-colors"
                 title={layoutOpt?.label}
               >
                 {layoutOpt?.icon ?? "T→"}
@@ -328,7 +336,7 @@ export default function SceneBoardView({
                   initial={{ opacity: 0, scale: 0.95 }}
                   animate={{ opacity: 1, scale: 1 }}
                   exit={{ opacity: 0, scale: 0.95 }}
-                  className="absolute left-0 top-full mt-1 bg-white rounded-xl border border-surface-200 shadow-xl p-1.5 z-40 min-w-[120px]"
+                  className="absolute left-0 top-full mt-1 bg-surface-50 rounded-xl border border-surface-200 shadow-xl p-1.5 z-40 min-w-[120px]"
                 >
                   {LAYOUT_OPTIONS.map((opt) => (
                     <button
@@ -340,7 +348,7 @@ export default function SceneBoardView({
                       }}
                       className={`w-full flex items-center gap-2 px-2 py-1 rounded-lg text-[11px] transition-colors ${
                         currentLayout === opt.value
-                          ? "bg-brand-50 text-brand-600 font-medium"
+                          ? "bg-brand-500/15 text-brand-600 font-medium"
                           : "text-surface-700 hover:bg-surface-50"
                       }`}
                     >
@@ -360,7 +368,7 @@ export default function SceneBoardView({
       <div
         draggable
         onDragStart={(e) => handleTaskDragStart(e as unknown as React.DragEvent, task.id)}
-        className={`group/task flex items-center gap-3 p-3 rounded-xl border border-surface-200 bg-white hover:shadow-card transition-all ${
+        className={`group/task flex items-center gap-3 p-3 rounded-xl border border-surface-200 bg-surface-50 hover:shadow-card transition-all ${
           draggingTaskId === task.id ? "opacity-50" : ""
         }`}
         style={{ cursor: "grab" }}
@@ -392,7 +400,7 @@ export default function SceneBoardView({
             <div className="relative">
               <button
                 onClick={(e) => { e.stopPropagation(); setPickerOpen(!pickerOpen); }}
-                className="w-7 h-7 rounded-lg flex items-center justify-center text-surface-400 hover:text-brand-500 hover:bg-brand-50 transition-colors text-[10px] font-bold"
+                className="w-7 h-7 rounded-lg flex items-center justify-center text-surface-400 hover:text-brand-500 hover:bg-brand-500/15 transition-colors text-[10px] font-bold"
                 title="Расположение задачи"
               >
                 {layoutOpt?.icon ?? "T→"}
@@ -405,7 +413,7 @@ export default function SceneBoardView({
                       initial={{ opacity: 0, scale: 0.95 }}
                       animate={{ opacity: 1, scale: 1 }}
                       exit={{ opacity: 0, scale: 0.95 }}
-                      className="absolute right-0 top-full mt-1 bg-white rounded-xl border border-surface-200 shadow-xl p-2 z-40 min-w-[140px]"
+                      className="absolute right-0 top-full mt-1 bg-surface-50 rounded-xl border border-surface-200 shadow-xl p-2 z-40 min-w-[140px]"
                     >
                       {LAYOUT_OPTIONS.map((opt) => (
                         <button
@@ -417,7 +425,7 @@ export default function SceneBoardView({
                           }}
                           className={`w-full flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs transition-colors ${
                             currentLayout === opt.value
-                              ? "bg-brand-50 text-brand-600 font-medium"
+                              ? "bg-brand-500/15 text-brand-600 font-medium"
                               : "text-surface-700 hover:bg-surface-50"
                           }`}
                         >
@@ -466,40 +474,82 @@ export default function SceneBoardView({
   return (
     <div
       data-board
-      className="flex-shrink-0 flex flex-col bg-white border-r border-surface-200 overflow-hidden"
+      className="flex-shrink-0 flex flex-col bg-surface-50 border-r border-surface-200 overflow-hidden"
       style={boardWidth ? { width: `${boardWidth}px` } : { width: "33.333%" }}
       onDragOver={onDragOver}
       onDrop={onDrop}
     >
-      <div className="px-6 py-3 border-b border-surface-100 flex items-center justify-between">
-        <div className="flex items-center gap-3">
+      <div className="px-6 py-3 border-b border-surface-100 flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3 flex-shrink-0">
           <div className="w-4 h-4 rounded-full" style={{ backgroundColor: colorDef.accent }} />
           <span className="text-[10px] font-bold uppercase tracking-wide" style={{ color: colorDef.accent }}>
             Сцена {sceneIndex + 1}
           </span>
-          <span className="text-sm font-semibold text-surface-900">{scene.title}</span>
+          <span className="text-sm font-semibold text-surface-900 truncate max-w-[200px]">{scene.title}</span>
         </div>
-        <div className="flex items-center gap-2">
-          {onAddNoteBlock && (
+
+        <div className="flex items-center gap-1">
+          <div className="flex items-center bg-surface-100 rounded-lg p-0.5">
             <button
-              onClick={onAddNoteBlock}
-              className="text-xs px-3 py-1.5 rounded-lg border border-emerald-200 text-emerald-600 hover:border-emerald-400 hover:bg-emerald-50 transition-colors flex items-center gap-1.5"
+              onClick={() => { setActiveTab("text"); onAddTextBlock(); }}
+              className={`text-xs px-3 py-1.5 rounded-md font-medium transition-colors ${
+                activeTab === "text"
+                  ? "bg-brand-500 text-white shadow-glow"
+                  : "text-surface-500 hover:text-surface-700"
+              }`}
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
-                <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
-              </svg>
-              Блок для записи
+              Текст
+            </button>
+            {onAddNoteBlock && (
+              <button
+                onClick={() => { setActiveTab("note"); onAddNoteBlock(); }}
+                className={`text-xs px-3 py-1.5 rounded-md font-medium transition-colors ${
+                  activeTab === "note"
+                    ? "bg-brand-500 text-white shadow-glow"
+                    : "text-surface-500 hover:text-surface-700"
+                }`}
+              >
+                Запись
+              </button>
+            )}
+            <button
+              onClick={() => { setActiveTab("image"); fileInputRef.current?.click(); }}
+              className={`text-xs px-3 py-1.5 rounded-md font-medium transition-colors ${
+                activeTab === "image"
+                  ? "bg-brand-500 text-white shadow-glow"
+                  : "text-surface-500 hover:text-surface-700"
+              }`}
+            >
+              Изображения
+            </button>
+          </div>
+
+          {onUploadImage && (
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onUploadImage(file);
+                if (fileInputRef.current) fileInputRef.current.value = "";
+              }}
+            />
+          )}
+
+          {onToggleBank && (
+            <button
+              onClick={onToggleBank}
+              className={`text-xs px-3 py-1.5 rounded-lg border font-medium transition-colors ${
+                bankOpen
+                  ? "bg-brand-500/15 border-brand-400 text-brand-600"
+                  : "border-surface-200 text-surface-600 hover:border-brand-400 hover:bg-brand-500/15 hover:text-brand-600"
+              }`}
+            >
+              📋 Задания
             </button>
           )}
-          <button
-            onClick={onAddTextBlock}
-            className="text-xs px-3 py-1.5 rounded-lg border border-surface-200 text-surface-600 hover:border-brand-400 hover:bg-brand-50 hover:text-brand-600 transition-colors flex items-center gap-1.5"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
-              <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-            Текстовый блок
-          </button>
         </div>
       </div>
 
@@ -574,7 +624,7 @@ export default function SceneBoardView({
                     <div
                       className={`flex items-start gap-4 p-4 rounded-xl border-2 transition-all ${
                         dragOverBlockId === block.id
-                          ? "border-brand-400 bg-brand-50/50"
+                          ? "border-brand-400 bg-brand-500/10"
                           : isNote
                             ? "border-emerald-200 bg-emerald-50/30"
                             : "border-transparent hover:border-surface-200"
@@ -680,7 +730,7 @@ export default function SceneBoardView({
                               </div>
                               <div>
                                 <p className="text-[10px] font-semibold text-surface-500 uppercase mb-1">Превью</p>
-                                <div className={`border border-surface-200 rounded-lg px-3 py-2 bg-white min-h-[60px] ${
+                                <div className={`border border-surface-200 rounded-lg px-3 py-2 bg-surface-50 min-h-[60px] ${
                                   block.data.variant === "heading"
                                     ? "text-sm font-bold text-surface-900 leading-tight"
                                     : "text-xs text-surface-700 leading-snug"

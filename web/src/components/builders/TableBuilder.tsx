@@ -86,7 +86,7 @@ export default function TableBuilder({ value, onChange }: Props) {
           className={`${cell} flex-1`}
         />
         <button onClick={removeNode} disabled={c.nodes.length <= 2} className="w-8 h-8 rounded-lg border border-surface-200 hover:bg-surface-100 disabled:opacity-40">−</button>
-        <button onClick={addNode} className="w-8 h-8 rounded-lg border border-brand-300 bg-brand-50 text-brand-600 hover:bg-brand-100">+</button>
+        <button onClick={addNode} className="w-8 h-8 rounded-lg border border-brand-300 bg-brand-500/15 text-brand-600 hover:bg-brand-500/25">+</button>
       </div>
 
       <p className="text-[11px] text-surface-500">Заполни расстояния — зеркальная ячейка заполнится сама.</p>
@@ -110,7 +110,7 @@ export default function TableBuilder({ value, onChange }: Props) {
                       <input
                         value={weight(c.edges, rn, cn)}
                         onChange={(e) => setWeight(rn, cn, e.target.value.replace(/[^\d]/g, ""))}
-                        className="w-12 h-8 text-center text-sm focus:outline-none focus:bg-brand-50"
+                        className="w-12 h-8 text-center text-sm focus:outline-none focus:bg-brand-500/15"
                       />
                     )}
                   </td>

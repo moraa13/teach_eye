@@ -7,6 +7,7 @@ import TeacherLayout from "../components/TeacherLayout";
 import BankSidebar from "../components/BankSidebar";
 import RichText from "../components/lesson/RichText";
 import SpotlightView from "../components/SpotlightView";
+import LiveBoardTeacher from "../components/board/LiveBoardTeacher";
 import type { BankTask, LessonRun, Participant, Scene, Widget } from "../types";
 
 const POLL_MS = 2500;
@@ -76,7 +77,7 @@ function ParticipantCard({ p, sceneCount, onClick, isSpotlight, onSpotlight }: {
       }`}
     >
       <div className="flex items-start gap-3 mb-3">
-        <div className="w-9 h-9 rounded-xl bg-brand-100 flex items-center justify-center text-brand-600 font-bold text-sm shrink-0">
+        <div className="w-9 h-9 rounded-xl bg-brand-500/25 flex items-center justify-center text-brand-600 font-bold text-sm shrink-0">
           {initials || "?"}
         </div>
         <div className="flex-1 min-w-0">
@@ -355,7 +356,7 @@ function EndedScreen({ run, onBack }: { run: LessonRun; onBack: () => void }) {
             {sorted.map((p, i) => (
               <div key={p.session_id} className="flex items-center gap-3 px-4 py-3">
                 <span className="w-6 text-sm font-bold text-surface-500 text-center">{i + 1}</span>
-                <div className="w-8 h-8 rounded-lg bg-brand-100 flex items-center justify-center text-brand-600 font-bold text-xs shrink-0">
+                <div className="w-8 h-8 rounded-lg bg-brand-500/25 flex items-center justify-center text-brand-600 font-bold text-xs shrink-0">
                   {p.student_name.split(" ").map(w => w[0]).join("").slice(0, 2).toUpperCase() || "?"}
                 </div>
                 <div className="flex-1 min-w-0">
@@ -412,6 +413,7 @@ export default function TeacherLive() {
   const [newTextBlock, setNewTextBlock] = useState("");
   const [newTextReveal, setNewTextReveal] = useState(false);
   const [newTextDelay, setNewTextDelay] = useState(2000);
+  const [view, setView] = useState<"class" | "board">("class");
   const blocksContainerRef = useRef<HTMLDivElement | null>(null);
 
   const elapsed = useTimer(run?.started_at, run?.status === "active");
@@ -436,6 +438,9 @@ export default function TeacherLive() {
       const env = await runApi.get(Number(runId));
       setRun(env.run);
       setScenes(env.lesson?.scenes ?? []);
+      // Sync focusedBlockIndex with server's visible_block_index
+      const visibleBlockIndex = env.run.teacher_state?.visible_block_index ?? 0;
+      setFocusedBlockIndex(visibleBlockIndex);
     } catch { /* ignore poll errors */ }
   }
 
@@ -473,16 +478,20 @@ export default function TeacherLive() {
     }
   }
 
-  function stepForward() {
-    if (textBlocks.length === 0) return;
+  async function stepForward() {
+    if (!runId || textBlocks.length === 0) return;
     if (focusedBlockIndex < textBlocks.length - 1) {
       const nextIndex = focusedBlockIndex + 1;
-      setFocusedBlockIndex(nextIndex);
-      const container = blocksContainerRef.current;
-      if (container) {
-        const blockEl = container.children[nextIndex] as HTMLElement | undefined;
-        blockEl?.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
+      try {
+        await runApi.blockAdvance(Number(runId), nextIndex);
+        setFocusedBlockIndex(nextIndex);
+        await fetchRun();
+        const container = blocksContainerRef.current;
+        if (container) {
+          const blockEl = container.children[nextIndex] as HTMLElement | undefined;
+          blockEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      } catch { /* ignore */ }
     }
   }
 
@@ -626,7 +635,7 @@ export default function TeacherLive() {
                 <button
                   onClick={goBack}
                   disabled={advancing || (run?.current_scene_index ?? 0) === 0}
-                  className="text-sm font-semibold px-3 py-2 rounded-xl border border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-50 disabled:opacity-30 transition-colors"
+                  className="text-sm font-semibold px-3 py-2 rounded-xl border border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-500/15 disabled:opacity-30 transition-colors"
                 >
                   ← Назад
                 </button>
@@ -641,7 +650,7 @@ export default function TeacherLive() {
                         idx === (run?.current_scene_index ?? 0)
                           ? "bg-brand-500 text-white"
                           : idx <= (run?.highest_unlocked_scene_index ?? 0)
-                            ? "bg-brand-100 text-brand-600 hover:bg-brand-200"
+                            ? "bg-brand-500/25 text-brand-600 hover:bg-brand-200"
                             : "bg-surface-100 text-surface-400 hover:bg-surface-200"
                       }`}
                     >
@@ -653,7 +662,7 @@ export default function TeacherLive() {
                 <button
                   onClick={stepForward}
                   disabled={textBlocks.length === 0 || focusedBlockIndex >= textBlocks.length - 1}
-                  className="text-sm font-semibold px-3 py-2 rounded-xl border border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-50 disabled:opacity-30 transition-colors"
+                  className="text-sm font-semibold px-3 py-2 rounded-xl border border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-500/15 disabled:opacity-30 transition-colors"
                 >
                   Вперёд ▸
                 </button>
@@ -679,8 +688,8 @@ export default function TeacherLive() {
                       }}
                       className={`text-sm px-3 py-2 rounded-xl border transition-colors ${
                         run?.live_comment
-                          ? "border-brand-400 bg-brand-50 text-brand-600"
-                          : "border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-50"
+                          ? "border-brand-400 bg-brand-500/15 text-brand-600"
+                          : "border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-500/15"
                       }`}
                     >
                       💬
@@ -689,7 +698,7 @@ export default function TeacherLive() {
 
                   <button
                     onClick={() => setCodeVisible(!codeVisible)}
-                    className="text-sm px-3 py-2 rounded-xl border border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-50 transition-colors"
+                    className="text-sm px-3 py-2 rounded-xl border border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-500/15 transition-colors"
                   >
                     {codeVisible ? "Скрыть код" : "Показать код"}
                   </button>
@@ -742,8 +751,41 @@ export default function TeacherLive() {
               <span>Сцена {(run?.current_scene_index ?? 0) + 1} / {scenes.length || "?"}</span>
               <span>·</span>
               <span>{participants.length} онлайн</span>
+              <div className="ml-auto flex items-center gap-1">
+                <button
+                  onClick={() => setView("class")}
+                  className={`text-xs font-semibold px-3 py-1.5 rounded-lg transition-colors ${
+                    view === "class" ? "bg-brand-500 text-white" : "bg-surface-100 text-surface-600 hover:bg-surface-200"
+                  }`}
+                >
+                  Класс
+                </button>
+                <button
+                  onClick={() => setView("board")}
+                  className={`text-xs font-semibold px-3 py-1.5 rounded-lg transition-colors relative ${
+                    view === "board" ? "bg-brand-500 text-white" : "bg-surface-100 text-surface-600 hover:bg-surface-200"
+                  }`}
+                >
+                  Доска
+                  {run?.teacher_state?.board_active && (
+                    <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400" />
+                  )}
+                </button>
+              </div>
             </div>
 
+            {view === "board" && (
+              <LiveBoardTeacher
+                runId={Number(runId)}
+                boardActive={run?.teacher_state?.board_active ?? false}
+                boardPage={run?.teacher_state?.board_page ?? 0}
+                boardPages={run?.teacher_state?.board_pages ?? 1}
+                onStateChange={fetchRun}
+              />
+            )}
+
+            {view === "class" && (
+            <>
             {/* Code card */}
             {codeVisible && (
               <div className="rounded-2xl bg-brand-500 p-5 flex items-center justify-between text-white shadow-card-hover">
@@ -755,7 +797,7 @@ export default function TeacherLive() {
                     {run?.access_code || runId}
                   </p>
                   <p className="text-xs text-brand-200 mt-2.5">
-                    Открыть: <span className="font-mono bg-white/10 rounded px-1">localhost:5173/student</span>
+                    Открыть: <span className="font-mono bg-white/10 rounded px-1">{window.location.origin}/student</span>
                   </p>
                 </div>
                 <div className="flex flex-col gap-2 items-end">
@@ -815,7 +857,7 @@ export default function TeacherLive() {
                     <button
                       onClick={() => { setQuizBankOpen(false); setBankOpen(true); }}
                       disabled={injecting}
-                      className="text-xs font-medium px-2.5 py-1 rounded-lg border border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-50 transition-colors disabled:opacity-40"
+                      className="text-xs font-medium px-2.5 py-1 rounded-lg border border-surface-200 text-surface-700 hover:border-brand-400 hover:bg-brand-500/15 transition-colors disabled:opacity-40"
                     >
                       {injecting ? "…" : "+ Задача"}
                     </button>
@@ -895,7 +937,7 @@ export default function TeacherLive() {
                           <div
                             key={block.id || `block-${blockIdx}`}
                             className={`rounded-xl p-3 transition-all ${
-                              isFocused ? "bg-brand-50 border-2 border-brand-400" : "bg-surface-50 border border-surface-200"
+                              isFocused ? "bg-brand-500/15 border-2 border-brand-400" : "bg-surface-50 border border-surface-200"
                             }`}
                           >
                             {block.variant === "heading" ? (
@@ -961,7 +1003,7 @@ export default function TeacherLive() {
                 <p className="text-5xl mb-3">👋</p>
                 <p className="text-surface-700 font-semibold text-lg">Ждём учеников…</p>
                 <p className="text-sm text-surface-700 mt-1">
-                  Ученики заходят на <span className="font-mono bg-surface-200 rounded px-1">localhost:5173/student</span> и вводят код{" "}
+                  Ученики заходят на <span className="font-mono bg-surface-200 rounded px-1">{window.location.origin}/student</span> и вводят код{" "}
                   <strong className="font-mono">{run?.access_code || runId}</strong>
                 </p>
               </div>
@@ -1122,6 +1164,8 @@ export default function TeacherLive() {
                 </div>
               )}
             </div>
+            </>
+            )}
           </>
         )}
       </div>
@@ -1136,21 +1180,27 @@ export default function TeacherLive() {
         )}
       </AnimatePresence>
 
-      <div className="relative">
+      {/* Full-viewport anchor so BankSidebar's absolute positioning lines up with the screen edge
+          instead of collapsing into the zero-height wrapper at the bottom of the live page. */}
+      <div className="fixed inset-0 pointer-events-none z-40">
         <AnimatePresence>
           {bankOpen && (
-            <BankSidebar
-              open={bankOpen}
-              onClose={() => setBankOpen(false)}
-              onAddTask={(task) => { handleAddTask(task); setBankOpen(false); }}
-            />
+            <div className="absolute inset-0 pointer-events-auto">
+              <BankSidebar
+                open={bankOpen}
+                onClose={() => setBankOpen(false)}
+                onAddTask={(task) => { handleAddTask(task); setBankOpen(false); }}
+              />
+            </div>
           )}
           {quizBankOpen && (
-            <BankSidebar
-              open={quizBankOpen}
-              onClose={() => setQuizBankOpen(false)}
-              onAddTask={(task) => { handleQuizAddTask(task); }}
-            />
+            <div className="absolute inset-0 pointer-events-auto">
+              <BankSidebar
+                open={quizBankOpen}
+                onClose={() => setQuizBankOpen(false)}
+                onAddTask={(task) => { handleQuizAddTask(task); }}
+              />
+            </div>
           )}
         </AnimatePresence>
       </div>

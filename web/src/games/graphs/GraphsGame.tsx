@@ -226,7 +226,7 @@ export default function GraphsGame({ onExit }: Props) {
                     isComplete
                       ? "bg-emerald-100 border-emerald-400 text-emerald-700"
                       : isSelected
-                        ? "bg-brand-100 border-brand-400 text-brand-700 scale-110"
+                        ? "bg-brand-500/25 border-brand-400 text-brand-700 scale-110"
                         : "bg-white border-surface-300 text-surface-700 hover:border-brand-400"
                   }`}
                   style={{

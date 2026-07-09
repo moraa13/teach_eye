@@ -256,6 +256,8 @@ def create_lesson_from_blueprint(db, blueprint: dict[str, Any]) -> Lesson:
     """Builds a lesson tree (lesson -> scenes -> widgets) from a JSON-like blueprint."""
     lesson = Lesson(
         title=blueprint["title"],
+        teacher_id=blueprint.get("teacher_id"),
+        subject_id=blueprint.get("subject_id"),
         grade_band=blueprint.get("grade_band", ""),
         topic=blueprint.get("topic", ""),
         level=blueprint.get("level", ""),
@@ -343,17 +345,17 @@ def sync_lesson_from_blueprint(db, lesson: Lesson, blueprint: dict[str, Any]) ->
     return lesson
 
 
-def ensure_demo_lesson(db) -> Lesson:
-    """Creates the IP/powers-of-two demo lesson once and reuses it afterwards."""
+def ensure_demo_lesson(db, teacher_id: int | None = None) -> Lesson:
+    """Creates the IP/powers-of-two demo lesson once per teacher and reuses it afterwards."""
     blueprint = build_demo_lesson_blueprint()
-    existing = (
-        db.query(Lesson)
-        .filter(Lesson.title == blueprint["title"])
-        .order_by(Lesson.id.desc())
-        .first()
-    )
+    query = db.query(Lesson).filter(Lesson.title == blueprint["title"])
+    if teacher_id is not None:
+        query = query.filter(Lesson.teacher_id == teacher_id)
+    existing = query.order_by(Lesson.id.desc()).first()
     if existing:
         return sync_lesson_from_blueprint(db, existing, blueprint)
+    if teacher_id is not None:
+        blueprint["teacher_id"] = teacher_id
     return create_lesson_from_blueprint(db, blueprint)
 
 
@@ -372,14 +374,105 @@ def serialize_widget(widget: LessonWidget) -> dict[str, Any]:
 def serialize_scene(scene: LessonScene) -> dict[str, Any]:
     """Serializes a lesson scene with all widgets sorted in authoring order."""
     widgets = sorted(scene.widgets, key=lambda w: (w.order_index, w.id))
+
+    # Extract text_blocks from layout (board nodes with kind="text")
+    layout = load_json(scene.layout_json, {})
+    board = layout.get("board", {}) if isinstance(layout, dict) else {}
+    nodes = board.get("nodes", []) if isinstance(board, dict) else []
+    edges = board.get("edges", []) if isinstance(board, dict) else []
+
+    # Build mapping from task node id to widget id
+    # Widgets are created from task nodes during materialization
+    # We need to match them by checking widget config for task_id
+    node_to_widget_id: dict[str, int] = {}
+
+    # Find task nodes and match with widgets
+    task_nodes = [
+        n for n in nodes
+        if isinstance(n, dict)
+        and (n.get("data") or {}).get("kind") == "task"
+    ]
+
+    for task_node in task_nodes:
+        task_data = (task_node.get("data") or {}).get("task", {})
+        task_id = task_data.get("id") if isinstance(task_data, dict) else None
+        if not task_id:
+            continue
+        # Find widget with this task_id
+        for w in widgets:
+            w_config = load_json(w.config_json, {}) if w.config_json else (w.config or {})
+            if isinstance(w_config, dict) and w_config.get("task_id") == task_id:
+                node_to_widget_id[task_node["id"]] = w.id
+                break
+
+    node_positions: dict[str, dict[str, float]] = {}
+    for n in nodes:
+        if isinstance(n, dict) and n.get("id"):
+            node_positions[n["id"]] = n.get("position", {"x": 0, "y": 0})
+
+    text_blocks = []
+    for idx, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            continue
+        node_data = node.get("data") or {}
+        if node_data.get("kind") != "text":
+            continue
+        if node_data.get("kind") == "comment":
+            continue
+
+        connected_widget_ids = []
+        node_id = node.get("id", "")
+        for edge in edges:
+            if not isinstance(edge, dict):
+                continue
+            if edge.get("source") == node_id:
+                target_id = edge.get("target", "")
+                if target_id in node_to_widget_id:
+                    connected_widget_ids.append(node_to_widget_id[target_id])
+
+        pos = node.get("position", {"x": 0, "y": 0})
+        block = {
+            "id": node_id,
+            "text": node_data.get("text", ""),
+            "variant": node_data.get("variant", "paragraph"),
+            "order_index": idx,
+            "widget_ids": connected_widget_ids,
+            "reveal": node_data.get("reveal", False),
+            "reveal_delay_ms": node_data.get("reveal_delay_ms", 2000),
+            "position": pos,
+        }
+        if node_data.get("size"):
+            block["size"] = node_data["size"]
+        if node_data.get("style"):
+            block["style"] = node_data["style"]
+        if node_data.get("fontSize"):
+            block["fontSize"] = node_data["fontSize"]
+        text_blocks.append(block)
+
+    text_blocks.sort(key=lambda tb: (tb["position"].get("y", 0), tb["position"].get("x", 0)))
+    for i, tb in enumerate(text_blocks):
+        tb["order_index"] = i
+
+    widget_positions: dict[str, dict[str, float]] = {}
+    for node_id, widget_id in node_to_widget_id.items():
+        if node_id in node_positions:
+            widget_positions[str(widget_id)] = node_positions[node_id]
+
+    serialized_widgets = [serialize_widget(widget) for widget in widgets]
+    for sw in serialized_widgets:
+        wid = str(sw["id"])
+        if wid in widget_positions:
+            sw["position"] = widget_positions[wid]
+
     return {
         "id": scene.id,
         "title": scene.title,
         "scene_type": scene.scene_type,
         "order_index": scene.order_index,
-        "layout": load_json(scene.layout_json, {}),
+        "layout": layout,
         "notes_text": scene.notes_text or "",
-        "widgets": [serialize_widget(widget) for widget in widgets],
+        "widgets": serialized_widgets,
+        "text_blocks": text_blocks,
     }
 
 
@@ -450,6 +543,13 @@ def materialize_scenes_from_board(lesson: Lesson, db) -> list[dict[str, Any]]:
 
             widgets = []
             node_to_widget_id: dict[str, int] = {}
+            # Build node_positions map from ALL nodes (text/task/image alike) — needed below to
+            # backfill widget/text/image positions into the materialized scene. Mirrors the
+            # same map in `serialize_scene`; previously missing here, causing NameError on launch.
+            node_positions: dict[str, dict[str, float]] = {}
+            for n in nodes:
+                if isinstance(n, dict) and n.get("id"):
+                    node_positions[n["id"]] = n.get("position", {"x": 0, "y": 0})
             for task_node in task_nodes:
                 task_data = (task_node.get("data") or {}).get("task", {})
                 task_id = task_data.get("id") if isinstance(task_data, dict) else None
@@ -468,11 +568,13 @@ def materialize_scenes_from_board(lesson: Lesson, db) -> list[dict[str, Any]]:
                 n for i, n in enumerate(nodes)
                 if isinstance(n, dict)
                 and (n.get("data") or {}).get("kind") == "text"
+                and (n.get("data") or {}).get("kind") != "comment"
             ]
             text_nodes_with_index = [
                 (i, n) for i, n in enumerate(nodes)
                 if isinstance(n, dict)
                 and (n.get("data") or {}).get("kind") == "text"
+                and (n.get("data") or {}).get("kind") != "comment"
             ]
 
             text_blocks = []
@@ -509,13 +611,105 @@ def materialize_scenes_from_board(lesson: Lesson, db) -> list[dict[str, Any]]:
                     "variant": text_data.get("variant", "paragraph"),
                     "order_index": order_i,
                     "widget_ids": [wid for _, wid in connected_widget_ids],
+                    "position": text_node.get("position", {"x": 0, "y": 0}),
                 }
                 if text_data.get("reveal"):
                     block["reveal"] = True
                     block["reveal_delay_ms"] = text_data.get("reveal_delay_ms", 2000)
                 if connected_image_urls:
                     block["images"] = connected_image_urls
+                if text_data.get("size"):
+                    block["size"] = text_data["size"]
+                if text_data.get("style"):
+                    block["style"] = text_data["style"]
+                if text_data.get("fontSize"):
+                    block["fontSize"] = text_data["fontSize"]
                 text_blocks.append(block)
+
+            image_nodes = [
+                n for n in nodes
+                if isinstance(n, dict)
+                and (n.get("data") or {}).get("kind") == "image"
+            ]
+            connected_image_ids = set()
+            for edge in edges:
+                if isinstance(edge, dict) and (edge.get("data") or {}).get("kind") != "image":
+                    target_id = edge.get("target", "")
+                    target_node = next((n for n in nodes if isinstance(n, dict) and n.get("id") == target_id), None)
+                    if target_node and (target_node.get("data") or {}).get("kind") == "image":
+                        connected_image_ids.add(target_id)
+            for edge in edges:
+                if isinstance(edge, dict):
+                    target_id = edge.get("target", "")
+                    target_node = next((n for n in nodes if isinstance(n, dict) and n.get("id") == target_id), None)
+                    if target_node and (target_node.get("data") or {}).get("kind") == "image":
+                        connected_image_ids.add(target_id)
+
+            image_blocks = []
+            for img_node in image_nodes:
+                img_id = img_node.get("id", "")
+                if img_id in connected_image_ids:
+                    continue
+                img_data = img_node.get("data") or {}
+                url = img_data.get("url", "")
+                if not url:
+                    continue
+                image_blocks.append({
+                    "id": img_id,
+                    "url": url,
+                    "caption": img_data.get("caption", ""),
+                    "position": img_node.get("position", {"x": 0, "y": 0}),
+                    "size": img_data.get("size", {}),
+                })
+
+            scene_widgets = []
+            for w in widgets:
+                task_node_id = next((tid for tid, wid in node_to_widget_id.items() if wid == w["id"]), None)
+                pos = node_positions.get(task_node_id, {"x": 0, "y": 0}) if task_node_id else {"x": 0, "y": 0}
+                task_node = next((n for n in nodes if isinstance(n, dict) and n.get("id") == task_node_id), None) if task_node_id else None
+                task_size = (task_node.get("data") or {}).get("size", {}) if task_node else {}
+                sw = dict(w)
+                sw["position"] = pos
+                if task_size:
+                    sw["size"] = task_size
+                scene_widgets.append(sw)
+
+            # Tables and code listings — kind:"table" / kind:"code" board nodes flow into their own
+            # arrays on the materialized scene, mirroring `image_blocks`. Student renderer reads them
+            # directly; no edges or attachments — they're standalone blocks like images.
+            table_blocks = []
+            for tn in nodes:
+                if not (isinstance(tn, dict) and (tn.get("data") or {}).get("kind") == "table"):
+                    continue
+                td = tn.get("data") or {}
+                rows = td.get("rows") or []
+                if not rows:
+                    continue
+                table_blocks.append({
+                    "id": tn.get("id", ""),
+                    "headers": td.get("headers") or [],
+                    "rows": rows,
+                    "caption": td.get("caption") or "",
+                    "variant": td.get("variant") or "data",
+                    "position": tn.get("position", {"x": 0, "y": 0}),
+                    "size": td.get("size", {}),
+                })
+
+            code_blocks = []
+            for cn in nodes:
+                if not (isinstance(cn, dict) and (cn.get("data") or {}).get("kind") == "code"):
+                    continue
+                cd = cn.get("data") or {}
+                if not cd.get("code"):
+                    continue
+                code_blocks.append({
+                    "id": cn.get("id", ""),
+                    "code": cd.get("code") or "",
+                    "lang": cd.get("lang") or "",
+                    "caption": cd.get("caption") or "",
+                    "position": cn.get("position", {"x": 0, "y": 0}),
+                    "size": cd.get("size", {}),
+                })
 
             result.append({
                 "id": scene.id,
@@ -524,8 +718,11 @@ def materialize_scenes_from_board(lesson: Lesson, db) -> list[dict[str, Any]]:
                 "order_index": scene.order_index,
                 "layout": {},
                 "notes_text": scene.notes_text or "",
-                "widgets": widgets,
+                "widgets": scene_widgets,
                 "text_blocks": text_blocks,
+                "image_blocks": image_blocks,
+                "table_blocks": table_blocks,
+                "code_blocks": code_blocks,
             })
     else:
         # Legacy format: single blob in scenes[0]

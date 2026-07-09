@@ -1,21 +1,23 @@
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import { authApi } from "../api";
 import { useSessionStore } from "../stores/session";
 
 export default function TeacherLogin() {
   const nav = useNavigate();
+  const loc = useLocation();
   const { auth, setAuth } = useSessionStore();
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const from = ((loc.state as { from?: string } | null)?.from || "/teacher/library");
 
   // Already signed in as a teacher — skip the form.
   useEffect(() => {
-    if (auth?.profile.role === "teacher") nav("/teacher/board", { replace: true });
-  }, [auth, nav]);
+    if (auth?.profile.role === "teacher") nav(from, { replace: true });
+  }, [auth, from, nav]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -25,7 +27,7 @@ export default function TeacherLogin() {
     try {
       const { token, profile } = await authApi.teacherLogin(name, password);
       setAuth({ token, profile });
-      nav("/teacher/board", { replace: true });
+      nav(from, { replace: true });
     } catch {
       setError("Неверное имя или пароль");
     } finally {
@@ -86,7 +88,7 @@ export default function TeacherLogin() {
           Нет аккаунта?{" "}
           <button
             type="button"
-            onClick={() => nav("/teacher/register")}
+            onClick={() => nav("/teacher/register", { state: { from } })}
             className="text-brand-600 hover:text-brand-700 font-medium"
           >
             Зарегистрироваться

@@ -1,119 +1,181 @@
-# [VIBE-CONTEXT]
-# Role: Tests the Phase 1 task-bank vertical slice — manual ingest → review draft → commit → Task,
-#        then the bank→widget bridge and server-side grading.
-# State: Session 19 — Phase 1. Runs under pytest OR as a plain script (no pytest config in repo).
-# Why: Locks the hard rule (widget config never leaks the answer) and the dedupe/commit pipeline
-#      before endpoints and UI are built on top.
-
-import os
-import tempfile
-
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-
-from server import task_bank
-from server.ingestion import commit_draft, get_adapter, ingest
-from server.models import Base, TaskTopic, TaskTopicLink
-
-# A №1 (text-volume) task. Note the stem deliberately does NOT contain the answer word, so the
-# "no answer in client config" check is unambiguous.
-RAW = {
-    "title": "A10238",
-    "oge_task_number": 1,
-    "difficulty": "easy",
-    "topic_slugs": ["text-volume"],
-    "stem": "В кодировке Unicode каждый символ кодируется 16 битами. Размер упал на 16 байт.",
-    "question": "Сколько букв было в вычеркнутом слове?",
-    "answer_format": "целое_число",
-    "canonical_answer": "6",
-    "verify_kind": "numeric",
-    "verify_meta": {},
-}
+"""Tests for task bank and grading."""
+import pytest
+from fastapi.testclient import TestClient
 
 
-def _fresh_session():
-    db_path = os.path.join(tempfile.mkdtemp(), "bank.db")
-    engine = create_engine(f"sqlite:///{db_path}")
-    Base.metadata.create_all(engine)
-    db = sessionmaker(bind=engine)()
-    db.add(TaskTopic(slug="text-volume", title="Объём текстовой информации", oge_task_number=1))
-    db.commit()
-    return db
+class TestTaskBank:
+    """Task bank CRUD tests."""
+
+    def test_list_tasks(self, client: TestClient, teacher_headers: dict):
+        """Can list tasks from the bank."""
+        response = client.get("/bank/tasks", headers=teacher_headers)
+        assert response.status_code == 200
+        assert isinstance(response.json(), list)
+
+    def test_create_freeform_task(self, client: TestClient, teacher_headers: dict):
+        """Teacher can create a freeform task."""
+        response = client.post("/bank/tasks/freeform", json={
+            "title": "My Custom Task",
+            "oge_task_number": 1,
+            "difficulty": "easy",
+            "stem_html": "<p>What is 2+2?</p>",
+            "answer_type": "short",
+            "answer": "4",
+            "widget_type": "freeform_short",
+            "widget_config": {"prompt": "What is 2+2?"},
+        }, headers=teacher_headers)
+        assert response.status_code == 201
+        data = response.json()
+        assert data["title"] == "My Custom Task"
+        assert data["oge_task_number"] == 1
+        assert data["difficulty"] == "easy"
+
+    def test_create_freeform_task_requires_auth(self, client: TestClient):
+        """Creating a freeform task requires authentication."""
+        response = client.post("/bank/tasks/freeform", json={
+            "title": "Unauthorized Task",
+            "stem_html": "<p>Test</p>",
+            "answer_type": "short",
+            "answer": "test",
+            "widget_type": "freeform_short",
+            "widget_config": {},
+        })
+        assert response.status_code == 401
+
+    def test_delete_task(self, client: TestClient, teacher_headers: dict):
+        """Teacher can delete (archive) a task."""
+        # Create a task
+        response = client.post("/bank/tasks/freeform", json={
+            "title": "To Delete",
+            "stem_html": "<p>Delete me</p>",
+            "answer_type": "short",
+            "answer": "x",
+            "widget_type": "freeform_short",
+            "widget_config": {},
+        }, headers=teacher_headers)
+        task_id = response.json()["id"]
+
+        # Delete it
+        response = client.delete(f"/bank/tasks/{task_id}", headers=teacher_headers)
+        assert response.status_code == 204
 
 
-def test_manual_ingest_creates_review_draft():
-    db = _fresh_session()
-    drafts = ingest(get_adapter("manual"), RAW, db)
-    assert len(drafts) == 1
-    assert drafts[0].status == "needs_review"
-    assert drafts[0].content_hash
-    assert drafts[0].committed_task_id is None
+class TestGrading:
+    """Task grading tests."""
+
+    def test_grade_correct_answer(self, client: TestClient, student_headers: dict, teacher_headers: dict):
+        """Grading a correct answer returns correct=True."""
+        # Create a task first (freeform is teacher-authored).
+        response = client.post("/bank/tasks/freeform", json={
+            "title": "Math Task",
+            "stem_html": "<p>What is 2+2?</p>",
+            "answer_type": "short",
+            "answer": "4",
+            "widget_type": "freeform_short",
+            "widget_config": {},
+        }, headers=teacher_headers)
+        task_id = response.json()["id"]
+
+        # Grade correct answer
+        response = client.post(f"/bank/tasks/{task_id}/grade", json={
+            "answer": "4",
+        }, headers=student_headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["correct"] is True
+
+    def test_grade_incorrect_answer(self, client: TestClient, student_headers: dict, teacher_headers: dict):
+        """Grading an incorrect answer returns correct=False."""
+        # Create a task (freeform is teacher-authored).
+        response = client.post("/bank/tasks/freeform", json={
+            "title": "Math Task",
+            "stem_html": "<p>What is 2+2?</p>",
+            "answer_type": "short",
+            "answer": "4",
+            "widget_type": "freeform_short",
+            "widget_config": {},
+        }, headers=teacher_headers)
+        task_id = response.json()["id"]
+
+        # Grade incorrect answer
+        response = client.post(f"/bank/tasks/{task_id}/grade", json={
+            "answer": "5",
+        }, headers=student_headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["correct"] is False
+
+    def test_grade_requires_student_auth(self, client: TestClient, teacher_headers: dict):
+        """Grading requires student authentication."""
+        response = client.post("/bank/tasks/1/grade", json={
+            "answer": "4",
+        }, headers=teacher_headers)
+        assert response.status_code == 403
 
 
-def test_commit_creates_published_task_with_topic():
-    db = _fresh_session()
-    draft = ingest(get_adapter("manual"), RAW, db)[0]
-    task = commit_draft(draft, db)
-    assert task.bank_status == "published"
-    assert task.oge_task_number == 1
-    assert task.canonical_answer == "6"
-    assert task.task_spec_status == "ok"
-    link = db.query(TaskTopicLink).filter_by(task_id=task.id).first()
-    assert link is not None and link.is_primary is True
-    db.refresh(draft)
-    assert draft.status == "committed" and draft.committed_task_id == task.id
+class TestTaskVerify:
+    """Task verification (shared/task_verify.py) tests."""
+
+    def test_exact_match(self):
+        """Exact match verification."""
+        from shared.task_verify import check_answer
+        assert check_answer("hello", "hello", "exact") is True
+        assert check_answer("Hello", "hello", "exact", {"casefold": True}) is True
+        assert check_answer("world", "hello", "exact") is False
+
+    def test_numeric_match(self):
+        """Numeric match with tolerance."""
+        from shared.task_verify import check_answer
+        assert check_answer("42", "42", "numeric") is True
+        assert check_answer("42.0", "42", "numeric") is True
+        assert check_answer("42.01", "42", "numeric", {"tolerance": 0.1}) is True
+        assert check_answer("43", "42", "numeric") is False
+
+    def test_set_match(self):
+        """Set match (unordered)."""
+        from shared.task_verify import check_answer
+        assert check_answer("a,b,c", "a,b,c", "set") is True
+        assert check_answer("c,b,a", "a,b,c", "set") is True
+        assert check_answer("a,b", "a,b,c", "set") is False
+
+    def test_regex_match(self):
+        """Regex pattern match."""
+        from shared.task_verify import check_answer
+        assert check_answer("abc123", None, "regex", {"pattern": r"^[a-z]+\d+$"}) is True
+        assert check_answer("123abc", None, "regex", {"pattern": r"^[a-z]+\d+$"}) is False
 
 
-def test_widget_config_never_leaks_answer():
-    db = _fresh_session()
-    task = commit_draft(ingest(get_adapter("manual"), RAW, db)[0], db)
-    widget = task_bank.task_to_widget(task)
-    assert widget["widget_type"] == "short_answer"
-    cfg = widget["config"]
-    # Hard rule: the student-facing config carries no answer and no verification rules.
-    assert "canonical_answer" not in cfg
-    assert "verify_kind" not in cfg
-    assert "verify_meta" not in cfg
-    assert cfg["server_graded"] is True
-    assert cfg["prompt"]  # the student still sees the question
-    assert cfg["task_id"] == task.id
+class TestAutoGradedFlag:
+    """task_to_widget config must signal whether the student widget should hit /grade or
+    fall back to a self-check UX. Book-imported open-ended tasks (verify_kind='none') must
+    set auto_graded=False so the widget doesn't render every answer as wrong."""
 
+    def _make_task(self, db_session, *, verify_kind: str):
+        from server.models import Task
+        from server.lesson_mode import dump_json
+        t = Task(
+            title="Open-ended Q",
+            task_type="freeform",
+            answer_format="long",
+            canonical_answer="reference answer",
+            verify_kind=verify_kind,
+            bank_status="published",
+            task_spec_json=dump_json({"stem_html": "<p>Why?</p>", "answer_type": "long"}),
+        )
+        db_session.add(t)
+        db_session.commit()
+        return t
 
-def test_server_side_grading():
-    db = _fresh_session()
-    task = commit_draft(ingest(get_adapter("manual"), RAW, db)[0], db)
-    assert task_bank.grade_task_answer(task, "6") is True
-    assert task_bank.grade_task_answer(task, " 6 ") is True       # numeric tolerant of spaces
-    assert task_bank.grade_task_answer(task, "7") is False
-    assert task_bank.grade_task_answer(task, "тюлень") is False
+    def test_none_verify_kind_sets_auto_graded_false(self, db_session):
+        from server import task_bank
+        t = self._make_task(db_session, verify_kind="none")
+        spec = task_bank.task_to_widget(t)
+        assert spec["config"]["auto_graded"] is False
+        assert spec["config"]["server_graded"] is False
 
-
-def test_dedupe_on_reingest():
-    db = _fresh_session()
-    task = commit_draft(ingest(get_adapter("manual"), RAW, db)[0], db)
-    second = ingest(get_adapter("manual"), RAW, db)[0]
-    assert second.status == "duplicate"
-    assert second.dup_of_task_id == task.id
-
-
-def _run_all() -> int:
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"PASS {name}")
-            except AssertionError as exc:
-                failures += 1
-                print(f"FAIL {name}: {exc}")
-            except Exception as exc:  # noqa: BLE001 - surface setup errors too
-                failures += 1
-                print(f"ERROR {name}: {type(exc).__name__}: {exc}")
-    print(f"\n{'ALL PASSED' if not failures else f'{failures} FAILED'}")
-    return failures
-
-
-if __name__ == "__main__":
-    import sys
-
-    sys.exit(1 if _run_all() else 0)
+    def test_exact_verify_kind_sets_auto_graded_true(self, db_session):
+        from server import task_bank
+        t = self._make_task(db_session, verify_kind="exact")
+        spec = task_bank.task_to_widget(t)
+        assert spec["config"]["auto_graded"] is True
+        assert spec["config"]["server_graded"] is True

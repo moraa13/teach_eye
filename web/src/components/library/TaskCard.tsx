@@ -28,7 +28,7 @@ export default function TaskCard({ task, onDelete, onAddToLesson }: Props) {
     >
       <div className="flex items-start gap-2">
         {task.oge_task_number != null && (
-          <span className="shrink-0 text-[11px] font-black text-brand-600 bg-brand-100 rounded-lg px-2 py-0.5 leading-none">
+          <span className="shrink-0 text-[11px] font-black text-brand-600 bg-brand-500/25 rounded-lg px-2 py-0.5 leading-none">
             №{task.oge_task_number}
           </span>
         )}
@@ -54,7 +54,7 @@ export default function TaskCard({ task, onDelete, onAddToLesson }: Props) {
         {onAddToLesson && (
           <button
             onClick={() => onAddToLesson(task)}
-            className="flex-1 py-1.5 rounded-xl bg-brand-50 text-brand-600 text-xs font-medium hover:bg-brand-100 transition-colors"
+            className="flex-1 py-1.5 rounded-xl bg-brand-500/15 text-brand-600 text-xs font-medium hover:bg-brand-500/25 transition-colors"
           >
             + В урок
           </button>

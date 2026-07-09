@@ -6,10 +6,11 @@ import GraphBuilder from "./GraphBuilder";
 import ExecutorBuilder from "./ExecutorBuilder";
 import UrlBuilder from "./UrlBuilder";
 import TraceBuilder from "./TraceBuilder";
+import TruthTableBuilder from "./TruthTableBuilder";
 
 /** Slot types that get a dedicated full-width builder UI instead of a single inline control. */
 export const BUILDER_TYPES = new Set<string>([
-  "logic_builder", "euler_builder", "table_builder", "graph_builder", "executor_builder", "url_builder", "trace_builder",
+  "logic_builder", "euler_builder", "table_builder", "graph_builder", "executor_builder", "url_builder", "trace_builder", "truth_table_builder",
 ]);
 
 type Props = {
@@ -38,6 +39,8 @@ export default function SpecialBuilder(props: Props) {
       return <UrlBuilder {...props} />;
     case "trace_builder":
       return <TraceBuilder {...props} />;
+    case "truth_table_builder":
+      return <TruthTableBuilder {...props} />;
     default:
       return null;
   }

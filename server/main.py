@@ -1,17 +1,17 @@
 # [VIBE-CONTEXT]
-# Role: FastAPI entry point for Teacher's Eye — login, heartbeat, task upload, submissions,
-#       AI feedback delivery, admin monitoring, remote session termination, and CSV export.
-# State: Session 10 — configurable session duration via POST /config/session_duration;
-#        duration is baked into each session at login so mid-lesson changes don't affect
-#        in-progress timers. GET /admin/stats now returns duration_seconds per session.
-# Why: BackgroundTasks keeps both task-analysis and submission-feedback responses instant;
-#      polling endpoints decouple AI latency from the UX on both sides.
+# Role: FastAPI entry point for Teacher's Eye — auth, lessons, task bank, grading,
+#       classroom control, admin monitoring, and data export.
+# State: Session 23 — AI layer removed (no more Gemini/Anthropic). Feedback comes from
+#        voice_pack.py (pre-written phrases) and deterministic grading via task_verify.py.
+# Why: The platform runs entirely on rule-based logic — no external API dependencies for
+#      core functionality. This makes it faster, cheaper, and fully offline-capable.
 
 import base64
 import csv
 import io
 import json
 import math
+import os
 import random
 import string
 from contextlib import asynccontextmanager
@@ -20,20 +20,13 @@ from pathlib import Path
 
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Response, UploadFile
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as DBSession
 from sqlalchemy import or_
 
-from server.ai_engine import (
-    OGE_AGENT_SPEC_VERSION,
-    analyze_task_structured_or_fallback,
-    extract_catalog_problem_id_or_fallback,
-    get_feedback_or_fallback,
-)
 from server.code_runner import run_python_code
 from server.lesson_mode import (
     create_lesson_from_blueprint,
@@ -46,6 +39,7 @@ from server.lesson_mode import (
     serialize_participant,
     serialize_run,
     serialize_run_lesson,
+    serialize_scene,
     sync_lesson_from_blueprint,
 )
 from server.models import (
@@ -59,15 +53,19 @@ from server.models import (
     LessonScoreConfig,
     LessonStarEvent,
     LessonWidget,
+    LessonSchedule,
     SessionLocal,
     Session as SessionModel,
     Student,
     Submission,
+    Subject,
     Task,
     TaskAttempt,
     TaskDraft,
     TaskTopic,
     TaskTopicLink,
+    Teacher,
+    TeacherSettings,
     UiLabel,
     UploadedImage,
     engine,
@@ -82,6 +80,7 @@ from server.auth import (
     hash_secret,
     issue_token,
     optional_identity,
+    require_admin,
     require_student,
     require_teacher,
     revoke_token,
@@ -110,6 +109,49 @@ _session_config: dict = {
     "duration_seconds": SESSION_DURATION_SECONDS,
 }
 
+# ponytail: process-local only; use shared storage if multiple API workers need one counter.
+_student_login_failures: dict[tuple[int, str], tuple[int, datetime]] = {}
+_STUDENT_LOGIN_MAX_ATTEMPTS = 5
+_STUDENT_LOGIN_WINDOW = timedelta(minutes=5)
+_STUDENT_LOGIN_BLOCK = timedelta(minutes=5)
+_STUDENT_LOGIN_ERROR = "Неверные данные входа"
+_STUDENT_LOGIN_BLOCK_ERROR = "Слишком много попыток. Попробуйте позже"
+
+
+def _student_login_key(student_id: int, request: Request) -> tuple[int, str]:
+    host = request.client.host if request.client else ""
+    return (student_id, host)
+
+
+def _raise_student_login_failure(key: tuple[int, str]) -> None:
+    now = datetime.utcnow()
+    count, expires_at = _student_login_failures.get(key, (0, now + _STUDENT_LOGIN_WINDOW))
+    if expires_at <= now:
+        count, expires_at = 0, now + _STUDENT_LOGIN_WINDOW
+    count += 1
+    if count >= _STUDENT_LOGIN_MAX_ATTEMPTS:
+        _student_login_failures[key] = (count, now + _STUDENT_LOGIN_BLOCK)
+        raise HTTPException(status_code=429, detail=_STUDENT_LOGIN_BLOCK_ERROR)
+    _student_login_failures[key] = (count, expires_at)
+    raise HTTPException(status_code=401, detail=_STUDENT_LOGIN_ERROR)
+
+
+def _check_student_login_block(key: tuple[int, str]) -> None:
+    now = datetime.utcnow()
+    entry = _student_login_failures.get(key)
+    if not entry:
+        return
+    count, expires_at = entry
+    if expires_at <= now:
+        _student_login_failures.pop(key, None)
+        return
+    if count >= _STUDENT_LOGIN_MAX_ATTEMPTS:
+        raise HTTPException(status_code=429, detail=_STUDENT_LOGIN_BLOCK_ERROR)
+
+
+def _reset_student_login_failures(key: tuple[int, str]) -> None:
+    _student_login_failures.pop(key, None)
+
 
 # ---------------------------------------------------------------------------
 # Lifespan — DB bootstrap via Alembic
@@ -120,7 +162,11 @@ def _run_migrations() -> None:
 
     This replaces the former _add_column_if_missing hack with proper versioned
     migrations. The alembic.ini must exist at the project root.
+    Skipped in test mode (TEACHEYE_TEST_MODE=1).
     """
+    import os
+    if os.environ.get("TEACHEYE_TEST_MODE") == "1":
+        return
     # [LOGIC-ANCHOR] alembic upgrade head is idempotent — safe to call on every startup.
     # New installs get all tables created by migration 001; existing DBs get only the
     # missing columns added by migration 002 (and any future revisions).
@@ -141,30 +187,27 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Teacher's Eye API", version="0.4.0", lifespan=lifespan)
-_LESSON_MODE_STATIC_DIR = Path(__file__).resolve().parent.parent / "frontend" / "lesson_mode"
 
-# Tauri desktop runs from http://tauri.localhost, so local API calls are cross-origin.
+# Production is same-origin via the frontend proxy; dev uses Vite on localhost.
+_extra_origins = [
+    o.strip()
+    for o in os.environ.get("TEACHEYE_ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://tauri.localhost",
-        "https://tauri.localhost",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://localhost:5300",
+        "http://127.0.0.1:5300",
+        *_extra_origins,
     ],
     allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-if _LESSON_MODE_STATIC_DIR.exists():
-    app.mount(
-        "/lesson-mode-static",
-        StaticFiles(directory=str(_LESSON_MODE_STATIC_DIR)),
-        name="lesson-mode-static",
-    )
-
 
 # ---------------------------------------------------------------------------
 # Dependency
@@ -177,6 +220,16 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+from server.materials import router as materials_router
+app.include_router(materials_router)
+
+from server.live_board import router as board_router
+app.include_router(board_router)
+
+from server.parsed_books import router as parsed_books_router
+app.include_router(parsed_books_router)
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +298,7 @@ class LessonSceneRequest(BaseModel):
 
 class LessonCreateRequest(BaseModel):
     title: str
+    subject_id: int | None = None
     grade_band: str = ""
     topic: str = ""
     level: str = ""
@@ -264,7 +318,6 @@ class LessonRunCreateRequest(BaseModel):
 class LessonRunJoinRequest(BaseModel):
     student_name: str = ""
     class_name: str = ""
-    session_id: int | None = None  # desktop client passes its own session_id; web omits it
 
 
 class LessonRunAdvanceRequest(BaseModel):
@@ -393,71 +446,6 @@ class RosterImportRequest(BaseModel):
 # Background tasks
 # ---------------------------------------------------------------------------
 
-def _analyze_and_save_task(task_id: int, image_bytes: bytes, solution_code: str, task_type: str) -> None:
-    """Calls Gemini once: teacher_summary for feedback prompts + JSON spec for a future agent.
-
-    Runs after POST /tasks already responded so the teacher gets an instant
-    "Загружено" confirmation. Uses its own DB session (request session is closed).
-    """
-    # [AI-INTERACTION] Multimodal Gemini — tasks.ai_analysis + tasks.task_spec_*.
-    outcome = analyze_task_structured_or_fallback(image_bytes, solution_code, task_type)
-
-    db = SessionLocal()
-    try:
-        task = db.query(Task).filter(Task.id == task_id).first()
-        if task:
-            task.ai_analysis = outcome.teacher_summary
-            task.task_spec_status = outcome.spec_status
-            task.task_spec_error = outcome.spec_error
-            if outcome.spec_status == "ok" and outcome.spec_json:
-                task.task_spec_json = outcome.spec_json
-                task.task_spec_version = OGE_AGENT_SPEC_VERSION
-            else:
-                task.task_spec_json = None
-                task.task_spec_version = None
-            db.commit()
-    finally:
-        db.close()
-
-
-def _catalog_title_suffix(extracted: str | None, source: str, task_id: int) -> str:
-    """Builds the non-prefix part of a batch task title (digits for ОГЭ/КЕГЭ, compact for ФИПИ)."""
-    if extracted:
-        s = str(extracted).strip()
-        if source in ("reshu_oge", "kege"):
-            digits = "".join(c for c in s if c.isdigit())
-            if digits:
-                return digits
-        compact = "".join(c for c in s if c.isalnum())
-        if compact:
-            return compact[:24]
-    return f"u{task_id}"
-
-
-def _generate_and_save_feedback(
-    submission_id: int,
-    solution_text: str,
-    task_type: str,
-    task_analysis: str,
-) -> None:
-    """Calls the AI engine and persists the feedback to the submission record.
-
-    Runs after the HTTP response is already sent so the student never waits
-    for Gemini before seeing "Accepted". Uses its own DB session.
-    """
-    # [AI-INTERACTION] Background Gemini call — result written to submissions.ai_feedback.
-    feedback = get_feedback_or_fallback(solution_text, task_type, task_analysis)
-
-    db = SessionLocal()
-    try:
-        submission = db.query(Submission).filter(Submission.id == submission_id).first()
-        if submission:
-            submission.ai_feedback = feedback
-            db.commit()
-    finally:
-        db.close()
-
-
 # ---------------------------------------------------------------------------
 # Lesson-run access code helpers
 # ---------------------------------------------------------------------------
@@ -513,6 +501,14 @@ def _next_class_student_number(class_name: str, db: DBSession) -> int:
 def _get_lesson_or_404(lesson_id: int, db: DBSession) -> Lesson:
     """Loads a lesson or raises a clean 404 for Lesson Mode routes."""
     lesson = db.query(Lesson).filter(Lesson.id == lesson_id).first()
+    if not lesson:
+        raise HTTPException(status_code=404, detail="Lesson not found")
+    return lesson
+
+
+def _get_lesson_for_teacher(lesson_id: int, teacher_id: int, db: DBSession) -> Lesson:
+    """Loads a lesson and verifies it belongs to the given teacher."""
+    lesson = db.query(Lesson).filter(Lesson.id == lesson_id, Lesson.teacher_id == teacher_id).first()
     if not lesson:
         raise HTTPException(status_code=404, detail="Lesson not found")
     return lesson
@@ -798,15 +794,21 @@ def teacher_register(payload: TeacherRegisterRequest, db: DBSession = Depends(ge
 
 
 @app.post("/auth/student/login", status_code=201)
-def student_login(payload: StudentLoginRequest, db: DBSession = Depends(get_db)):
+def student_login(payload: StudentLoginRequest, request: Request, db: DBSession = Depends(get_db)):
     """Validates a roster student's PIN and returns a student bearer token bound to their id."""
+    login_key = _student_login_key(payload.student_id, request)
+    _check_student_login_block(login_key)
+
     student = db.query(Student).filter(Student.id == payload.student_id).first()
     if not student:
+        _raise_student_login_failure(login_key)
         raise HTTPException(status_code=404, detail="Ученик не найден")
     if not verify_secret(payload.pin, student.pin_hash, student.pin_salt):
+        _raise_student_login_failure(login_key)
         raise HTTPException(status_code=401, detail="Неверный PIN")
 
     # Stamp last_seen so the teacher dashboard shows them active right after login.
+    _reset_student_login_failures(login_key)
     student.last_seen = datetime.utcnow()
     db.commit()
 
@@ -834,6 +836,198 @@ def logout(token: str | None = Depends(bearer_token), db: DBSession = Depends(ge
 def auth_me(identity: Identity = Depends(current_identity)):
     """Returns the current identity's profile, or 401 if the token is missing/expired."""
     return _identity_profile(identity)
+
+
+# ---------------------------------------------------------------------------
+# Teacher profile & settings
+# ---------------------------------------------------------------------------
+
+
+class TeacherProfileUpdate(BaseModel):
+    name: str | None = None
+    email: str | None = None
+
+
+class TeacherPasswordChange(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class TeacherSettingsUpdate(BaseModel):
+    default_lesson_duration: int | None = None
+    classes: list[str] | None = None
+    subject: str | None = None
+
+
+@app.get("/teacher/profile")
+def get_teacher_profile(
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Returns the teacher's profile (name, email, avatar)."""
+    t = db.query(Teacher).filter(Teacher.id == teacher.teacher_id).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Учитель не найден")
+    return {
+        "id": t.id,
+        "name": t.name,
+        "email": t.email or "",
+        "avatar_url": t.avatar_url or "",
+        "is_admin": t.is_admin,
+        "created_at": t.created_at.isoformat() if t.created_at else None,
+    }
+
+
+@app.put("/teacher/profile")
+def update_teacher_profile(
+    payload: TeacherProfileUpdate,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Updates the teacher's profile (name, email)."""
+    t = db.query(Teacher).filter(Teacher.id == teacher.teacher_id).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Учитель не найден")
+
+    if payload.name is not None and payload.name.strip():
+        # Check if new name conflicts with existing teacher
+        existing = db.query(Teacher).filter(
+            Teacher.id != t.id,
+            Teacher.name.ilike(payload.name.strip())
+        ).first()
+        if existing:
+            raise HTTPException(status_code=409, detail="Имя уже занято")
+        t.name = payload.name.strip()
+
+    if payload.email is not None:
+        t.email = payload.email.strip() if payload.email.strip() else None
+
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/teacher/change-password")
+def change_teacher_password(
+    payload: TeacherPasswordChange,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Changes the teacher's password after verifying the current one."""
+    from server.auth import hash_secret, verify_secret
+
+    t = db.query(Teacher).filter(Teacher.id == teacher.teacher_id).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Учитель не найден")
+
+    if not verify_secret(payload.current_password, t.password_hash, t.password_salt):
+        raise HTTPException(status_code=401, detail="Неверный текущий пароль")
+
+    if len(payload.new_password) < 6:
+        raise HTTPException(status_code=400, detail="Пароль должен быть не короче 6 символов")
+
+    password_hash, password_salt = hash_secret(payload.new_password)
+    t.password_hash = password_hash
+    t.password_salt = password_salt
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/teacher/settings")
+def get_teacher_settings(
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Returns the teacher's settings (default duration, classes, subject)."""
+    settings = db.query(TeacherSettings).filter(TeacherSettings.teacher_id == teacher.teacher_id).first()
+    if not settings:
+        # Return defaults if no settings saved yet
+        return {
+            "default_lesson_duration": 45,
+            "classes": [],
+            "subject": "Информатика",
+        }
+    return {
+        "default_lesson_duration": settings.default_lesson_duration,
+        "classes": load_json(settings.classes_json, []),
+        "subject": settings.subject or "Информатика",
+    }
+
+
+@app.put("/teacher/settings")
+def update_teacher_settings(
+    payload: TeacherSettingsUpdate,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Updates the teacher's settings."""
+    settings = db.query(TeacherSettings).filter(TeacherSettings.teacher_id == teacher.teacher_id).first()
+    if not settings:
+        # Create settings if they don't exist
+        settings = TeacherSettings(teacher_id=teacher.teacher_id)
+        db.add(settings)
+
+    if payload.default_lesson_duration is not None:
+        if not (5 <= payload.default_lesson_duration <= 180):
+            raise HTTPException(status_code=400, detail="Длительность должна быть от 5 до 180 минут")
+        settings.default_lesson_duration = payload.default_lesson_duration
+
+    if payload.classes is not None:
+        settings.classes_json = dump_json(payload.classes)
+
+    if payload.subject is not None:
+        settings.subject = payload.subject
+
+    db.commit()
+    return {
+        "default_lesson_duration": settings.default_lesson_duration,
+        "classes": load_json(settings.classes_json, []),
+        "subject": settings.subject or "Информатика",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subjects
+# ---------------------------------------------------------------------------
+
+
+class SubjectCreate(BaseModel):
+    name: str
+    task_number_label: str = "№ задания"
+
+
+@app.get("/subjects")
+def list_subjects(db: DBSession = Depends(get_db)):
+    """Returns all subjects (informatics, math, physics, etc.)."""
+    subjects = db.query(Subject).order_by(Subject.name).all()
+    return [
+        {
+            "id": s.id,
+            "name": s.name,
+            "task_number_label": s.task_number_label or "№ задания",
+        }
+        for s in subjects
+    ]
+
+
+@app.post("/subjects", status_code=201)
+def create_subject(
+    payload: SubjectCreate,
+    teacher: Identity = Depends(require_admin),
+    db: DBSession = Depends(get_db),
+):
+    """Creates a new subject. Admin only."""
+    existing = db.query(Subject).filter(Subject.name == payload.name.strip()).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="Предмет уже существует")
+
+    subject = Subject(
+        name=payload.name.strip(),
+        task_number_label=payload.task_number_label.strip() or "№ задания",
+    )
+    db.add(subject)
+    db.commit()
+    db.refresh(subject)
+    return {"id": subject.id, "name": subject.name, "task_number_label": subject.task_number_label}
 
 
 @app.get("/classes")
@@ -885,7 +1079,7 @@ def teacher_list_students(
     db: DBSession = Depends(get_db),
 ):
     """Roster list, optionally filtered to one class, ordered by class then name."""
-    query = db.query(Student)
+    query = db.query(Student).filter(Student.teacher_id == _teacher.teacher_id)
     if class_name:
         query = query.filter(Student.class_name == class_name.strip().upper())
     students = query.order_by(Student.class_name, Student.name).all()
@@ -905,12 +1099,16 @@ def teacher_create_student(
         raise HTTPException(status_code=400, detail="Имя обязательно")
     existing = (
         db.query(Student)
-        .filter(Student.name == name, Student.class_name == class_name)
+        .filter(
+            Student.name == name,
+            Student.class_name == class_name,
+            Student.teacher_id == _teacher.teacher_id,
+        )
         .first()
     )
     if existing:
         raise HTTPException(status_code=409, detail="Такой ученик уже есть в этом классе")
-    student = Student(name=name, class_name=class_name)
+    student = Student(name=name, class_name=class_name, teacher_id=_teacher.teacher_id)
     db.add(student)
     db.commit()
     db.refresh(student)
@@ -925,7 +1123,11 @@ def teacher_update_student(
     db: DBSession = Depends(get_db),
 ):
     """Renames or reassigns a student's class."""
-    student = db.query(Student).filter(Student.id == student_id).first()
+    student = (
+        db.query(Student)
+        .filter(Student.id == student_id, Student.teacher_id == _teacher.teacher_id)
+        .first()
+    )
     if not student:
         raise HTTPException(status_code=404, detail="Ученик не найден")
     if payload.name is not None:
@@ -948,7 +1150,11 @@ def teacher_delete_student(
     Past sessions/submissions are left intact as historical record (they no longer surface in the
     roster). Deleting is a roster action, not a data purge.
     """
-    student = db.query(Student).filter(Student.id == student_id).first()
+    student = (
+        db.query(Student)
+        .filter(Student.id == student_id, Student.teacher_id == _teacher.teacher_id)
+        .first()
+    )
     if not student:
         raise HTTPException(status_code=404, detail="Ученик не найден")
     db.query(AuthToken).filter(
@@ -969,7 +1175,11 @@ def teacher_set_pin(
 
     The raw PIN is never persisted; only its salted hash. Re-issuing invalidates the old PIN.
     """
-    student = db.query(Student).filter(Student.id == student_id).first()
+    student = (
+        db.query(Student)
+        .filter(Student.id == student_id, Student.teacher_id == _teacher.teacher_id)
+        .first()
+    )
     if not student:
         raise HTTPException(status_code=404, detail="Ученик не найден")
     pin = generate_pin()
@@ -995,13 +1205,17 @@ def teacher_import_students(
             continue
         exists = (
             db.query(Student)
-            .filter(Student.name == name, Student.class_name == class_name)
+            .filter(
+                Student.name == name,
+                Student.class_name == class_name,
+                Student.teacher_id == _teacher.teacher_id,
+            )
             .first()
         )
         if exists:
             skipped += 1
             continue
-        db.add(Student(name=name, class_name=class_name))
+        db.add(Student(name=name, class_name=class_name, teacher_id=_teacher.teacher_id))
         created += 1
     db.commit()
     return {"created": created, "skipped": skipped}
@@ -1016,10 +1230,15 @@ def list_lessons(
     q: str | None = None,
     grade_band: str | None = None,
     author: str | None = None,
+    include_scenes: bool = False,
+    teacher: Identity = Depends(require_teacher),
     db: DBSession = Depends(get_db),
 ):
-    """Returns the shared lesson library with lightweight metadata for teacher pickers."""
-    query = db.query(Lesson)
+    """Returns the teacher's own lessons with lightweight metadata."""
+    query = db.query(Lesson).filter(
+        Lesson.teacher_id == teacher.teacher_id,
+        Lesson.is_gallery_template == False,
+    )
     if q:
         query = query.filter(
             or_(Lesson.title.ilike(f"%{q}%"), Lesson.topic.ilike(f"%{q}%"))
@@ -1029,8 +1248,10 @@ def list_lessons(
     if author:
         query = query.filter(Lesson.author_name.ilike(f"%{author}%"))
     lessons = query.order_by(Lesson.updated_at.desc(), Lesson.id.desc()).all()
-    return [
-        {
+
+    result = []
+    for lesson in lessons:
+        lesson_data = {
             "id": lesson.id,
             "title": lesson.title,
             "grade_band": lesson.grade_band or "",
@@ -1044,44 +1265,157 @@ def list_lessons(
             "scene_count": len(lesson.scenes),
             "updated_at": lesson.updated_at.isoformat() if lesson.updated_at else None,
         }
-        for lesson in lessons
-    ]
+        if include_scenes:
+            lesson_data["scenes"] = [serialize_scene(scene) for scene in sorted(lesson.scenes, key=lambda s: (s.order_index, s.id))]
+        result.append(lesson_data)
+    return result
 
 
 @app.post("/lessons", status_code=201)
-def create_lesson(payload: LessonCreateRequest, db: DBSession = Depends(get_db)):
+def create_lesson(
+    payload: LessonCreateRequest,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
     """Creates a new lesson with nested scenes and widgets for Lesson Mode."""
-    lesson = create_lesson_from_blueprint(db, payload.model_dump())
+    data = payload.model_dump()
+    data["teacher_id"] = teacher.teacher_id
+    lesson = create_lesson_from_blueprint(db, data)
     db.commit()
     db.refresh(lesson)
     return serialize_lesson(lesson)
 
 
 @app.put("/lessons/{lesson_id}")
-def update_lesson(lesson_id: int, payload: LessonCreateRequest, db: DBSession = Depends(get_db)):
+def update_lesson(
+    lesson_id: int,
+    payload: LessonCreateRequest,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
     """Updates an existing lesson in place so scene/widget ids remain stable where possible."""
-    lesson = _get_lesson_or_404(lesson_id, db)
+    lesson = _get_lesson_for_teacher(lesson_id, teacher.teacher_id, db)
     lesson = sync_lesson_from_blueprint(db, lesson, payload.model_dump())
     db.commit()
     db.refresh(lesson)
     return serialize_lesson(lesson)
 
 
+@app.get("/lesson-templates")
+def list_lesson_templates(
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Returns gallery templates visible to all teachers."""
+    templates = (
+        db.query(Lesson)
+        .filter(Lesson.is_gallery_template == True)
+        .order_by(Lesson.id.asc())
+        .all()
+    )
+    result = []
+    for lesson in templates:
+        scenes = sorted(lesson.scenes, key=lambda s: (s.order_index, s.id))
+        scene_titles = [s.title for s in scenes]
+        lesson_data = {
+            "id": lesson.id,
+            "title": lesson.title,
+            "grade_band": lesson.grade_band or "",
+            "topic": lesson.topic or "",
+            "level": lesson.level or "",
+            "author_name": lesson.author_name or "",
+            "summary": lesson.summary or "",
+            "tags": load_json(lesson.tags_json, []),
+            "status": lesson.status or "draft",
+            "is_template": bool(lesson.is_template),
+            "scene_count": len(scenes),
+            "scene_titles": scene_titles,
+            "updated_at": lesson.updated_at.isoformat() if lesson.updated_at else None,
+        }
+        result.append(lesson_data)
+    return result
+
+
+@app.post("/lesson-templates/{template_id}/clone", status_code=201)
+def clone_lesson_template(
+    template_id: int,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Deep-copies a gallery template into the teacher's own lesson library."""
+    template = db.query(Lesson).filter(
+        Lesson.id == template_id,
+        Lesson.is_gallery_template == True,
+    ).first()
+    if not template:
+        raise HTTPException(status_code=404, detail="Template not found")
+
+    cloned = Lesson(
+        title=template.title,
+        teacher_id=teacher.teacher_id,
+        subject_id=template.subject_id,
+        grade_band=template.grade_band or "",
+        topic=template.topic or "",
+        level=template.level or "",
+        author_name=template.author_name or "",
+        summary=template.summary or "",
+        tags_json=template.tags_json,
+        status="draft",
+        is_template=template.is_template,
+        is_gallery_template=False,
+    )
+    db.add(cloned)
+    db.flush()
+
+    for scene in sorted(template.scenes, key=lambda s: (s.order_index, s.id)):
+        new_scene = LessonScene(
+            lesson_id=cloned.id,
+            title=scene.title,
+            scene_type=scene.scene_type,
+            order_index=scene.order_index,
+            layout_json=scene.layout_json,
+            notes_text=scene.notes_text,
+        )
+        db.add(new_scene)
+        db.flush()
+
+        for widget in sorted(scene.widgets, key=lambda w: (w.order_index, w.id)):
+            new_widget = LessonWidget(
+                scene_id=new_scene.id,
+                widget_type=widget.widget_type,
+                title=widget.title,
+                order_index=widget.order_index,
+                layout_json=widget.layout_json,
+                config_json=widget.config_json,
+            )
+            db.add(new_widget)
+
+    db.commit()
+    db.refresh(cloned)
+    return serialize_lesson(cloned)
+
+
 @app.post("/lessons/demo/ip-powers", status_code=201)
-def create_ip_demo_lesson(db: DBSession = Depends(get_db)):
-    """Ensures the first IP/powers-of-two demonstration lesson exists."""
-    lesson = ensure_demo_lesson(db)
+def create_ip_demo_lesson(
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Ensures the first IP/powers-of-two demonstration lesson exists for this teacher."""
+    lesson = ensure_demo_lesson(db, teacher_id=teacher.teacher_id)
     db.commit()
     db.refresh(lesson)
     return serialize_lesson(lesson)
 
 
 @app.get("/lessons/authors")
-def list_lesson_authors(db: DBSession = Depends(get_db)):
-    """Returns distinct author names from all lessons."""
+def list_lesson_authors(
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Returns distinct author names from the teacher's own lessons."""
     rows = (
         db.query(Lesson.author_name)
-        .filter(Lesson.author_name.isnot(None))
+        .filter(Lesson.teacher_id == teacher.teacher_id, Lesson.author_name.isnot(None))
         .distinct()
         .all()
     )
@@ -1089,18 +1423,24 @@ def list_lesson_authors(db: DBSession = Depends(get_db)):
 
 
 @app.get("/lessons/{lesson_id}")
-def get_lesson(lesson_id: int, db: DBSession = Depends(get_db)):
+def get_lesson(
+    lesson_id: int,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
     """Returns one lesson with all scenes and widgets for runtime hydration."""
-    lesson = _get_lesson_or_404(lesson_id, db)
+    lesson = _get_lesson_for_teacher(lesson_id, teacher.teacher_id, db)
     return serialize_lesson(lesson)
 
 
 @app.delete("/lessons/{lesson_id}", status_code=204)
-def delete_lesson(lesson_id: int, db: DBSession = Depends(get_db)):
+def delete_lesson(
+    lesson_id: int,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
     """Deletes a lesson and all its scenes/widgets via SQLAlchemy cascade."""
-    lesson = db.get(Lesson, lesson_id)
-    if not lesson:
-        raise HTTPException(status_code=404, detail="Lesson not found")
+    lesson = _get_lesson_for_teacher(lesson_id, teacher.teacher_id, db)
     db.delete(lesson)
     db.commit()
 
@@ -1113,21 +1453,211 @@ class AssignAuthorRequest(BaseModel):
 def assign_lesson_author(
     lesson_id: int,
     body: AssignAuthorRequest,
+    teacher: Identity = Depends(require_teacher),
     db: DBSession = Depends(get_db),
 ):
     """Updates the author_name field on a lesson."""
-    lesson = db.get(Lesson, lesson_id)
-    if not lesson:
-        raise HTTPException(status_code=404, detail="Lesson not found")
+    lesson = _get_lesson_for_teacher(lesson_id, teacher.teacher_id, db)
     lesson.author_name = body.author_name
     db.commit()
     return {"ok": True}
 
 
+# ---------------------------------------------------------------------------
+# Schedule endpoints
+# ---------------------------------------------------------------------------
+
+class ScheduleEntryCreate(BaseModel):
+    lesson_id: int
+    class_name: str
+    weekday: int  # 0=Monday, 6=Sunday
+    lesson_number: int  # 1-10
+    room: str | None = None
+
+
+class ScheduleEntryUpdate(BaseModel):
+    lesson_id: int | None = None
+    class_name: str | None = None
+    lesson_number: int | None = None
+    room: str | None = None
+    active: bool | None = None
+
+
+def serialize_schedule_entry(entry: LessonSchedule) -> dict:
+    return {
+        "id": entry.id,
+        "lesson_id": entry.lesson_id,
+        "lesson_title": entry.lesson.title if entry.lesson else None,
+        "class_name": entry.class_name,
+        "weekday": entry.weekday,
+        "lesson_number": entry.lesson_number,
+        "room": entry.room,
+        "active": entry.active,
+        "created_at": entry.created_at.isoformat() if entry.created_at else None,
+    }
+
+
+@app.get("/schedule")
+def list_schedule(
+    weekday: int | None = None,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Returns the teacher's schedule, optionally filtered by weekday."""
+    query = db.query(LessonSchedule).filter(
+        LessonSchedule.teacher_id == teacher.teacher_id,
+        LessonSchedule.active == True,
+    )
+    if weekday is not None:
+        query = query.filter(LessonSchedule.weekday == weekday)
+    entries = query.order_by(LessonSchedule.weekday, LessonSchedule.lesson_number).all()
+    return [serialize_schedule_entry(e) for e in entries]
+
+
+@app.post("/schedule", status_code=201)
+def create_schedule_entry(
+    body: ScheduleEntryCreate,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Adds a new schedule entry."""
+    lesson = _get_lesson_for_teacher(body.lesson_id, teacher.teacher_id, db)
+    existing = db.query(LessonSchedule).filter(
+        LessonSchedule.teacher_id == teacher.teacher_id,
+        LessonSchedule.weekday == body.weekday,
+        LessonSchedule.lesson_number == body.lesson_number,
+        LessonSchedule.class_name == body.class_name.upper(),
+    ).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="Schedule slot already exists")
+    entry = LessonSchedule(
+        teacher_id=teacher.teacher_id,
+        lesson_id=lesson.id,
+        class_name=body.class_name.upper(),
+        weekday=body.weekday,
+        lesson_number=body.lesson_number,
+        room=body.room,
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return serialize_schedule_entry(entry)
+
+
+@app.put("/schedule/{entry_id}")
+def update_schedule_entry(
+    entry_id: int,
+    body: ScheduleEntryUpdate,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Updates a schedule entry."""
+    entry = db.query(LessonSchedule).filter(
+        LessonSchedule.id == entry_id,
+        LessonSchedule.teacher_id == teacher.teacher_id,
+    ).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Schedule entry not found")
+    if body.lesson_id is not None:
+        lesson = _get_lesson_for_teacher(body.lesson_id, teacher.teacher_id, db)
+        entry.lesson_id = lesson.id
+    if body.class_name is not None:
+        entry.class_name = body.class_name.upper()
+    if body.lesson_number is not None:
+        entry.lesson_number = body.lesson_number
+    if body.room is not None:
+        entry.room = body.room
+    if body.active is not None:
+        entry.active = body.active
+    db.commit()
+    db.refresh(entry)
+    return serialize_schedule_entry(entry)
+
+
+@app.delete("/schedule/{entry_id}", status_code=204)
+def delete_schedule_entry(
+    entry_id: int,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Soft-deletes a schedule entry (sets active=False)."""
+    entry = db.query(LessonSchedule).filter(
+        LessonSchedule.id == entry_id,
+        LessonSchedule.teacher_id == teacher.teacher_id,
+    ).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Schedule entry not found")
+    entry.active = False
+    db.commit()
+
+
+@app.get("/schedule/next-lesson")
+def get_next_lesson(
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Returns the next upcoming lesson based on current day/time and schedule."""
+    from datetime import datetime as dt
+    now = dt.now()
+    current_weekday = now.weekday()  # 0=Monday
+    current_hour = now.hour
+    current_minute = now.minute
+    current_time_minutes = current_hour * 60 + current_minute
+
+    # Lesson time slots (start, end) in minutes from midnight
+    LESSON_TIMES = [
+        (8*60+30, 9*60+15),    # 1: 8:30-9:15
+        (9*60+30, 10*60+15),   # 2: 9:30-10:15
+        (10*60+30, 11*60+15),  # 3: 10:30-11:15
+        (11*60+30, 12*60+15),  # 4: 11:30-12:15
+        (12*60+35, 13*60+20),  # 5: 12:35-13:20
+        (13*60+40, 14*60+25),  # 6: 13:40-14:25
+        (14*60+45, 15*60+30),  # 7: 14:45-15:30
+        (15*60+40, 16*60+25),  # 8: 15:40-16:25
+        (16*60+35, 17*60+20),  # 9: 16:35-17:20
+        (17*60+30, 18*60+15),  # 10: 17:30-18:15
+    ]
+
+    entries = db.query(LessonSchedule).filter(
+        LessonSchedule.teacher_id == teacher.teacher_id,
+        LessonSchedule.active == True,
+    ).order_by(LessonSchedule.weekday, LessonSchedule.lesson_number).all()
+
+    # Find current or next lesson
+    for entry in entries:
+        if entry.weekday < current_weekday:
+            continue
+        if entry.weekday == current_weekday:
+            lesson_num = entry.lesson_number
+            if lesson_num < 1 or lesson_num > len(LESSON_TIMES):
+                continue
+            start_min = LESSON_TIMES[lesson_num - 1][0]
+            if start_min < current_time_minutes:
+                continue
+        # Found next lesson
+        return {
+            "entry": serialize_schedule_entry(entry),
+            "lesson": serialize_lesson(entry.lesson) if entry.lesson else None,
+        }
+
+    # No upcoming lesson today, return first lesson of next school day
+    if entries:
+        first = entries[0]
+        return {
+            "entry": serialize_schedule_entry(first),
+            "lesson": serialize_lesson(first.lesson) if first.lesson else None,
+        }
+    return None
+
+
 @app.post("/lesson-runs", status_code=201)
-def create_lesson_run(payload: LessonRunCreateRequest, db: DBSession = Depends(get_db)):
+def create_lesson_run(
+    payload: LessonRunCreateRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
     """Starts a live classroom run from a lesson template."""
-    lesson = _get_lesson_or_404(payload.lesson_id, db)
+    lesson = _get_lesson_for_teacher(payload.lesson_id, _teacher.teacher_id, db)
     if _lesson_scene_count(lesson) == 0:
         raise HTTPException(status_code=409, detail="Lesson has no scenes yet")
 
@@ -1135,6 +1665,9 @@ def create_lesson_run(payload: LessonRunCreateRequest, db: DBSession = Depends(g
     materialized_scenes = materialize_scenes_from_board(lesson, db)
     if materialized_scenes:
         base_snapshot["scenes"] = materialized_scenes
+
+    for scene in base_snapshot.get("scenes", []):
+        scene["layout"] = {}
 
     run = LessonRun(
         lesson_id=lesson.id,
@@ -1173,12 +1706,15 @@ def inject_widget_into_scene(
     run_id: int,
     scene_index: int,
     payload: InjectWidgetRequest,
+    _teacher: Identity = Depends(require_teacher),
     db: DBSession = Depends(get_db),
 ):
     """Injects a task from the bank into an active lesson run's scene (live addition)."""
     from server.task_bank import task_to_widget
 
     run = _get_lesson_run_or_404(run_id, db)
+    if run.lesson.teacher_id != _teacher.teacher_id:
+        raise HTTPException(status_code=403, detail="Это не ваш урок")
     if run.status != "active":
         raise HTTPException(status_code=409, detail="Lesson run is not active")
 
@@ -1215,9 +1751,18 @@ def inject_widget_into_scene(
 
 
 @app.get("/lesson-runs")
-def list_lesson_runs(db: DBSession = Depends(get_db)):
-    """Returns all lesson runs ordered by most recent first."""
-    runs = db.query(LessonRun).order_by(LessonRun.id.desc()).all()
+def list_lesson_runs(
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Returns lesson runs for the current teacher, most recent first."""
+    runs = (
+        db.query(LessonRun)
+        .join(Lesson, LessonRun.lesson_id == Lesson.id)
+        .filter(Lesson.teacher_id == _teacher.teacher_id)
+        .order_by(LessonRun.id.desc())
+        .all()
+    )
     return [serialize_run(run, db=db) for run in runs]
 
 
@@ -1283,8 +1828,7 @@ def join_lesson_run(
     """Creates or returns the student's participant state inside a live lesson run.
 
     A logged-in student is bound by their token (name/class come from the roster, not the body).
-    Anonymous web clients may pass student_name + class_name to create a session inline, and legacy
-    desktop clients may pass an existing session_id to skip student creation.
+    Anonymous web clients may pass student_name + class_name to create a guest session inline.
     """
     run = _get_lesson_run_or_404(lesson_run_id, db)
 
@@ -1311,25 +1855,25 @@ def join_lesson_run(
             )
             db.add(session)
             db.flush()
-    elif payload.session_id is not None:
-        # Legacy path: desktop already manages its own session.
-        session = db.query(SessionModel).filter(SessionModel.id == payload.session_id).first()
-        if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
     else:
         # Web path: create or upsert student + fresh session in one shot.
         name = payload.student_name.strip()
         class_name = payload.class_name.strip().upper()
         if not name:
-            raise HTTPException(status_code=400, detail="student_name or session_id is required")
+            raise HTTPException(status_code=400, detail="student_name is required")
 
+        owner_teacher_id = run.lesson.teacher_id
         student = (
             db.query(Student)
-            .filter(Student.name == name, Student.class_name == class_name)
+            .filter(
+                Student.name == name,
+                Student.class_name == class_name,
+                Student.teacher_id == owner_teacher_id,
+            )
             .first()
         )
         if not student:
-            student = Student(name=name, class_name=class_name)
+            student = Student(name=name, class_name=class_name, teacher_id=owner_teacher_id)
             db.add(student)
             db.flush()
 
@@ -1353,7 +1897,7 @@ def join_lesson_run(
         .first()
     )
     if not participant:
-        is_guest_path = not (identity and identity.is_student and identity.subject_id) and payload.session_id is None
+        is_guest_path = not (identity and identity.is_student and identity.subject_id)
         participant = LessonParticipantState(
             lesson_run_id=lesson_run_id,
             session_id=session.id,
@@ -1376,6 +1920,7 @@ def join_lesson_run(
 def advance_lesson_run(
     lesson_run_id: int,
     payload: LessonRunAdvanceRequest,
+    _teacher: Identity = Depends(require_teacher),
     db: DBSession = Depends(get_db),
 ):
     """Moves the class to a new scene and expands the unlocked frontier."""
@@ -1396,6 +1941,12 @@ def advance_lesson_run(
     run.current_scene_index = next_scene_index
     run.highest_unlocked_scene_index = max(run.highest_unlocked_scene_index, next_scene_index)
     run.live_comment = None
+
+    # Reset visible block index when changing scenes
+    teacher_state = load_json(run.teacher_state_json, {})
+    teacher_state["visible_block_index"] = 0
+    run.teacher_state_json = dump_json(teacher_state)
+
     db.commit()
     db.refresh(run)
     return serialize_run(run, db=db)
@@ -1624,6 +2175,39 @@ def set_spotlight(
     return serialize_run(run, db=db)
 
 
+class BlockAdvanceRequest(BaseModel):
+    block_index: int | None = None
+
+
+@app.post("/lesson-runs/{lesson_run_id}/block-advance")
+def advance_visible_block(
+    lesson_run_id: int,
+    payload: BlockAdvanceRequest,
+    _teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Advances the visible block index for step-by-step content reveal.
+
+    If block_index is provided, sets visible_block_index to that value.
+    Otherwise, increments by 1 (reveals next block).
+    Students only see blocks up to visible_block_index.
+    """
+    run = _get_lesson_run_or_404(lesson_run_id, db)
+
+    teacher_state = load_json(run.teacher_state_json, {})
+
+    if payload.block_index is not None:
+        teacher_state["visible_block_index"] = payload.block_index
+    else:
+        current = teacher_state.get("visible_block_index", 0)
+        teacher_state["visible_block_index"] = current + 1
+
+    run.teacher_state_json = dump_json(teacher_state)
+    db.commit()
+    db.refresh(run)
+    return serialize_run(run, db=db)
+
+
 class InjectTextBlockRequest(BaseModel):
     text: str
     variant: str = "paragraph"
@@ -1834,6 +2418,7 @@ def award_participant_stars(
     lesson_run_id: int,
     session_id: int,
     payload: LessonParticipantStarsRequest,
+    _teacher: Identity = Depends(require_teacher),
     db: DBSession = Depends(get_db),
 ):
     """Adjusts a student's star progress in tenths so the teacher can reward growth manually."""
@@ -1948,56 +2533,15 @@ def create_code_run(payload: CodeRunRequest, db: DBSession = Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
-# Lesson Mode static demo pages
-# ---------------------------------------------------------------------------
-
-@app.get("/lesson-mode")
-def lesson_mode_index():
-    """Serves the browser-first Lesson Mode prototype when the static bundle exists."""
-    index_path = _LESSON_MODE_STATIC_DIR / "index.html"
-    if not index_path.exists():
-        raise HTTPException(status_code=404, detail="Lesson Mode frontend is not built yet")
-    return FileResponse(index_path)
-
-
-@app.get("/lesson-mode/teacher")
-def lesson_mode_teacher():
-    """Serves the teacher-facing Lesson Mode prototype page."""
-    page_path = _LESSON_MODE_STATIC_DIR / "teacher.html"
-    if not page_path.exists():
-        raise HTTPException(status_code=404, detail="Teacher Lesson Mode page is not built yet")
-    return FileResponse(page_path)
-
-
-@app.get("/lesson-mode/student")
-def lesson_mode_student():
-    """Serves the student-facing Lesson Mode prototype page."""
-    page_path = _LESSON_MODE_STATIC_DIR / "student.html"
-    if not page_path.exists():
-        raise HTTPException(status_code=404, detail="Student Lesson Mode page is not built yet")
-    return FileResponse(page_path)
-
-
-@app.get("/lesson-mode/stats")
-def lesson_mode_stats():
-    """Serves the statistics page for teacher overview and student self-view."""
-    page_path = _LESSON_MODE_STATIC_DIR / "stats.html"
-    if not page_path.exists():
-        raise HTTPException(status_code=404, detail="Stats page is not built yet")
-    return FileResponse(page_path)
-
-
-# ---------------------------------------------------------------------------
 # Task endpoints
 # ---------------------------------------------------------------------------
 
 @app.post("/tasks", status_code=201)
 def create_task(
     payload: TaskUploadRequest,
-    background_tasks: BackgroundTasks,
     db: DBSession = Depends(get_db),
 ):
-    """Accepts a teacher-uploaded task (screenshot + solution) and queues AI pre-analysis."""
+    """Accepts a teacher-uploaded task (screenshot + solution)."""
     try:
         image_bytes = base64.b64decode(payload.image_b64)
     except Exception:
@@ -2008,20 +2552,10 @@ def create_task(
         task_type=payload.task_type,
         image_data=image_bytes,
         solution_code=payload.solution_code,
-        task_spec_status="pending",
     )
     db.add(task)
     db.commit()
     db.refresh(task)
-
-    # [AI-INTERACTION] Queue multimodal analysis — teacher sees "Загружено" immediately.
-    background_tasks.add_task(
-        _analyze_and_save_task,
-        task_id=task.id,
-        image_bytes=image_bytes,
-        solution_code=payload.solution_code,
-        task_type=payload.task_type or "",
-    )
 
     return {"task_id": task.id, "status": "uploaded"}
 
@@ -2029,10 +2563,9 @@ def create_task(
 @app.post("/tasks/batch", status_code=201)
 def create_tasks_batch(
     payload: TaskBatchRequest,
-    background_tasks: BackgroundTasks,
     db: DBSession = Depends(get_db),
 ):
-    """Imports several task screenshots; titles are A/B/C + id from the image (Gemini vision)."""
+    """Imports several task screenshots."""
     if payload.source not in TASK_SOURCE_PREFIX:
         raise HTTPException(
             status_code=400,
@@ -2047,36 +2580,23 @@ def create_tasks_batch(
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid base64 in one of the images")
 
-        extracted_raw = extract_catalog_problem_id_or_fallback(image_bytes, payload.source)
-
         task = Task(
             title=f"{prefix}import",
             task_type=item.task_type,
             image_data=image_bytes,
             solution_code=payload.solution_code,
-            task_spec_status="pending",
             task_source=payload.source,
-            source_external_id=str(extracted_raw).strip() if extracted_raw else None,
         )
         db.add(task)
         db.flush()
-        suffix = _catalog_title_suffix(extracted_raw, payload.source, task.id)
-        task.title = f"{prefix}{suffix}"
+        task.title = f"{prefix}{task.id}"
         db.commit()
         db.refresh(task)
 
-        background_tasks.add_task(
-            _analyze_and_save_task,
-            task_id=task.id,
-            image_bytes=image_bytes,
-            solution_code=payload.solution_code,
-            task_type=item.task_type or "",
-        )
         created.append(
             {
                 "task_id": task.id,
                 "title": task.title,
-                "extracted_id": str(extracted_raw).strip() if extracted_raw else None,
             }
         )
 
@@ -2170,7 +2690,11 @@ def get_uploaded_image(image_id: int, db: DBSession = Depends(get_db)):
     img = db.query(UploadedImage).filter(UploadedImage.id == image_id).first()
     if not img:
         raise HTTPException(status_code=404, detail="Image not found")
-    return Response(content=img.data, media_type=img.content_type)
+    return Response(
+        content=img.data,
+        media_type=img.content_type,
+        headers={"Cache-Control": "public, max-age=31536000"},
+    )
 
 
 @app.get("/tasks/{task_id}/hint")
@@ -2284,6 +2808,7 @@ def _serialize_bank_task(task: Task, topics: list[dict] | None = None) -> dict:
         "verify_kind": task.verify_kind,
         "bank_status": task.bank_status,
         "task_source": task.task_source,
+        "exam_task_number": task.exam_task_number if task.exam_task_number is not None else task.oge_task_number,
         "topics": topics if topics is not None else [],
     }
 
@@ -2361,6 +2886,88 @@ def get_draft_image(draft_id: int, db: DBSession = Depends(get_db)):
     return Response(content=draft.raw_blob, media_type="image/png")
 
 
+# ── Kompege preset corpus (dev-side reference bank for the EGE constructor) ──
+# Reads JSON dumps under data/raw/kompege/task_{N}/ that the scraper wrote, exposes them
+# to the constructor UI so the teacher can pick a "real" kompege variant as a starting
+# point instead of authoring from scratch. The corpus is dev-only (not shipped in prod)
+# — endpoint returns [] when the directory is missing. Per-process cache avoids re-reading
+# 169+ JSON files on every request.
+
+_KOMPEGE_PRESETS_ROOT = Path(__file__).resolve().parent.parent / "data" / "raw" / "kompege"
+_kompege_preset_cache: dict[int, list[dict]] = {}
+
+
+def _load_kompege_presets(task_number: int) -> list[dict]:
+    """Reads and caches the per-task preset corpus. Returns [] if dumps are absent.
+
+    Each entry mirrors the TaskDump schema from scripts/scrape_kompege/parser.py minus
+    fields the UI doesn't need (we drop `assets` to keep payloads small).
+    """
+    if task_number in _kompege_preset_cache:
+        return _kompege_preset_cache[task_number]
+    task_dir = _KOMPEGE_PRESETS_ROOT / f"task_{task_number}"
+    if not task_dir.is_dir():
+        _kompege_preset_cache[task_number] = []
+        return []
+    out: list[dict] = []
+    for path in sorted(task_dir.glob("*.json")):
+        try:
+            d = load_json(path.read_text("utf-8"), {})
+        except OSError:
+            continue
+        out.append({
+            "external_id": d.get("external_id"),
+            "label": d.get("label"),
+            "difficulty": d.get("difficulty"),
+            "stem_text": d.get("stem_text"),
+            "stem_html": d.get("stem_html"),
+            "answer": d.get("answer"),
+            "source_url": d.get("source_url"),
+        })
+    _kompege_preset_cache[task_number] = out
+    return out
+
+
+@app.get("/kompege-presets")
+def list_kompege_presets(
+    task_number: int,
+    limit: int = 200,
+    _teacher: Identity = Depends(require_teacher),
+):
+    """Returns scraped kompege variants for the given EGE task number.
+
+    The UI shows these as starter-templates the teacher can click to auto-populate slots
+    (per-family extractors on the frontend). Empty list = no corpus on disk yet.
+    """
+    return _load_kompege_presets(task_number)[: max(0, limit)]
+
+
+@app.get("/exam-tracks")
+def list_exam_tracks(db: DBSession = Depends(get_db)):
+    """All study tracks (ОГЭ, ЕГЭ, классы школы) for the constructor's tab/class picker.
+
+    Frontend renders one tab per track sorted by sort_order. Tracks with is_exam=True
+    show a 1..task_count grid (ОГЭ/ЕГЭ); is_exam=False tracks (school grades) render
+    a topic list instead. Seeded in migration 031.
+    """
+    from server.models import ExamTrack
+    tracks = db.query(ExamTrack).order_by(ExamTrack.sort_order, ExamTrack.id).all()
+    return [
+        {
+            "id": t.id,
+            "slug": t.slug,
+            "title": t.title,
+            "short_title": t.short_title,
+            "task_count": t.task_count,
+            "sort_order": t.sort_order,
+            "icon": t.icon,
+            "color": t.color,
+            "is_exam": t.is_exam,
+        }
+        for t in tracks
+    ]
+
+
 @app.get("/bank/topics")
 def list_bank_topics(db: DBSession = Depends(get_db)):
     """Returns the topic taxonomy tree (flat, with parent_id) for tagging and filtering."""
@@ -2382,15 +2989,23 @@ def list_bank_topics(db: DBSession = Depends(get_db)):
 @app.get("/bank/tasks")
 def list_bank_tasks(
     oge_task_number: int | None = None,
+    exam_task_number: int | None = None,
+    task_source: str | None = None,
     difficulty: str | None = None,
     topic_slug: str | None = None,
     q: str | None = None,
     db: DBSession = Depends(get_db),
 ):
-    """Lists published bank tasks (answer-free), filterable by number / difficulty / topic."""
+    """Lists published bank tasks (answer-free), filterable by number / difficulty / topic / source."""
     query = db.query(Task).filter(Task.bank_status == "published")
-    if oge_task_number is not None:
+    if exam_task_number is not None:
+        query = query.filter(
+            or_(Task.exam_task_number == exam_task_number, Task.oge_task_number == exam_task_number)
+        )
+    elif oge_task_number is not None:
         query = query.filter(Task.oge_task_number == oge_task_number)
+    if task_source:
+        query = query.filter(Task.task_source == task_source)
     if difficulty:
         query = query.filter(Task.difficulty == difficulty)
     if topic_slug:
@@ -2411,6 +3026,88 @@ def list_bank_tasks(
         ]
         result.append(_serialize_bank_task(task, topic_titles))
     return result
+
+
+class FreeformTaskRequest(BaseModel):
+    title: str
+    oge_task_number: int | None = None
+    difficulty: str = "easy"
+    stem_html: str
+    answer_type: str
+    answer: str
+    widget_type: str
+    widget_config: dict = Field(default_factory=dict)
+
+
+@app.post("/bank/tasks/freeform", status_code=201)
+def create_freeform_task_endpoint(
+    payload: FreeformTaskRequest,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Creates a freeform task with rich-text content (teacher-authored)."""
+    task = task_bank.create_freeform_task(
+        db,
+        title=payload.title,
+        stem_html=payload.stem_html,
+        answer=payload.answer,
+        answer_type=payload.answer_type,
+        widget_type=payload.widget_type,
+        widget_config=payload.widget_config,
+        oge_task_number=payload.oge_task_number,
+        difficulty=payload.difficulty,
+    )
+    db.commit()
+    db.refresh(task)
+    return {
+        "id": task.id,
+        "title": task.title,
+        "oge_task_number": task.oge_task_number,
+        "difficulty": task.difficulty,
+        "answer_format": task.answer_format,
+    }
+
+
+@app.get("/bank/tasks/{task_id}/full")
+def get_bank_task_full(task_id: int, db: DBSession = Depends(get_db)):
+    """Returns the full freeform task payload (including answer) for the teacher editor."""
+    task = db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task_bank.load_freeform_task(task)
+
+
+@app.patch("/bank/tasks/{task_id}")
+def update_freeform_task_endpoint(
+    task_id: int,
+    payload: FreeformTaskRequest,
+    teacher: Identity = Depends(require_teacher),
+    db: DBSession = Depends(get_db),
+):
+    """Updates an existing freeform task in place (teacher-authored edits)."""
+    task = db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task_bank.update_freeform_task(
+        db,
+        task,
+        title=payload.title,
+        stem_html=payload.stem_html,
+        answer=payload.answer,
+        answer_type=payload.answer_type,
+        widget_config=payload.widget_config,
+        oge_task_number=payload.oge_task_number,
+        difficulty=payload.difficulty,
+    )
+    db.commit()
+    db.refresh(task)
+    return {
+        "id": task.id,
+        "title": task.title,
+        "oge_task_number": task.oge_task_number,
+        "difficulty": task.difficulty,
+        "answer_format": task.answer_format,
+    }
 
 
 @app.delete("/bank/tasks/{task_id}", status_code=204)
@@ -2545,6 +3242,10 @@ def grade_bank_task(
     When an authenticated student grades inside a live lesson, the attempt is persisted (with the
     lesson_run_id/scene_id from the payload) so it shows up in their stats and the teacher dashboard.
     """
+    # Grading is a student-facing action; teacher tokens are rejected up-front so a teacher
+    # accidentally hitting this endpoint never pollutes their own attempt history.
+    if identity and identity.is_teacher:
+        raise HTTPException(status_code=403, detail="Grading is for students")
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -2598,15 +3299,26 @@ def claim_star(
 @app.get("/templates")
 def list_templates(
     oge_task_number: int | None = None,
+    track: str | None = None,
     _teacher: Identity = Depends(require_teacher),
     db: DBSession = Depends(get_db),
 ):
-    """Lists published task templates, optionally filtered by OGE task number."""
-    from server.models import TaskTemplate
+    """Lists published task templates, filtered by OGE task number and/or track slug.
+
+    `track` filters by ExamTrack.slug (e.g. "oge", "ege"). Constructor UI passes this
+    when the teacher is inside a class-track view so they only see the templates for
+    that track.
+    """
+    from server.models import TaskTemplate, ExamTrack
     q = db.query(TaskTemplate).filter(TaskTemplate.status == "published")
     if oge_task_number is not None:
         q = q.filter(TaskTemplate.oge_task_number == oge_task_number)
-    templates = q.order_by(TaskTemplate.oge_task_number).all()
+    if track is not None:
+        track_row = db.query(ExamTrack).filter(ExamTrack.slug == track).first()
+        if not track_row:
+            return []
+        q = q.filter(TaskTemplate.track_id == track_row.id)
+    templates = q.order_by(TaskTemplate.exam_task_number, TaskTemplate.oge_task_number).all()
     return [_serialize_template(t) for t in templates]
 
 
@@ -2716,6 +3428,144 @@ def generate_from_template(
     }
 
 
+# ---------------------------------------------------------------------------
+# EGE numeric-file generator (Задания 17/25/26/27)
+# ---------------------------------------------------------------------------
+
+class EgeFileGenerateRequest(BaseModel):
+    n: int = Field(ge=1, le=100_000)
+    value_min: int
+    value_max: int
+    seed: int = 42
+    condition_id: str
+    params: dict = Field(default_factory=dict)
+
+
+@app.get("/ege-files/conditions")
+def list_ege_file_conditions(_teacher: Identity = Depends(require_teacher)):
+    """Catalogue of supported wordings for file-based tasks (17/25/26/27)."""
+    from server.ege_files import CONDITIONS
+    return [
+        {
+            "id": c.id,
+            "label": c.label,
+            "description": c.description,
+            "params": [
+                {"id": p.id, "label": p.label, "type": p.type, "default": p.default}
+                for p in c.params
+            ],
+        }
+        for c in CONDITIONS.values()
+    ]
+
+
+@app.post("/ege-files/generate")
+def generate_ege_file(
+    payload: EgeFileGenerateRequest,
+    _teacher: Identity = Depends(require_teacher),
+):
+    """Generate a deterministic .txt file + canonical answer for the chosen condition."""
+    from server.ege_files import FileSpec, TaskSpec, generate
+    if payload.value_min > payload.value_max:
+        raise HTTPException(status_code=422, detail="value_min must be ≤ value_max")
+    spec = TaskSpec(
+        file=FileSpec(
+            n=payload.n,
+            value_min=payload.value_min,
+            value_max=payload.value_max,
+            seed=payload.seed,
+        ),
+        condition_id=payload.condition_id,
+        params=payload.params,
+    )
+    try:
+        text, answer = generate(spec)
+    except KeyError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return {"file_text": text, "answer": answer}
+
+
+# ---------------------------------------------------------------------------
+# Trace pairs API (Задание 6 — генерация пар)
+# ---------------------------------------------------------------------------
+
+@app.get("/trace-pairs/sets")
+def get_trace_pair_sets(
+    _teacher: Identity = Depends(require_teacher),
+):
+    """Возвращает список доступных наборов пар для задания 6."""
+    from server.trace_pairs import get_pair_sets_summary
+    return get_pair_sets_summary()
+
+
+@app.get("/trace-pairs/conditions")
+def get_trace_conditions(
+    _teacher: Identity = Depends(require_teacher),
+):
+    """Возвращает список доступных условий для задания 6."""
+    from server.trace_pairs import get_conditions_summary
+    return get_conditions_summary()
+
+
+@app.get("/trace-pairs/table")
+def get_trace_pairs_table(
+    _teacher: Identity = Depends(require_teacher),
+):
+    """Возвращает полную таблицу всех комбинаций наборов пар и условий с ответами."""
+    from server.trace_pairs import get_all_combinations
+    return get_all_combinations()
+
+
+class TracePairsGenerateRequest(BaseModel):
+    condition_id: str
+    pair_set_id: str | None = None
+    count: int = 9
+    target_yes: int | None = None
+    seed: int | None = None
+
+
+@app.post("/trace-pairs/generate")
+def generate_trace_pairs(
+    payload: TracePairsGenerateRequest,
+    _teacher: Identity = Depends(require_teacher),
+):
+    """Генерирует пары для задания 6 с указанными параметрами.
+
+    Возвращает пары, ответ и trace_json для использования в шаблоне.
+    """
+    from server.trace_pairs import generate_pairs_for_condition, pairs_to_trace_json
+
+    try:
+        result = generate_pairs_for_condition(
+            condition_id=payload.condition_id,
+            pair_set_id=payload.pair_set_id,
+            count=payload.count,
+            target_yes=payload.target_yes,
+            seed=payload.seed,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    trace_json = pairs_to_trace_json(
+        pairs=result["pairs"],
+        condition_id=payload.condition_id,
+        mode="count",
+    )
+
+    return {
+        "pairs": result["pairs"],
+        "pairs_str": result["pairs_str"],
+        "answer": result["answer"],
+        "count": result["count"],
+        "condition": {
+            "id": result["condition"]["id"],
+            "label": result["condition"]["label"],
+            "difficulty": result["condition"]["difficulty"],
+        },
+        "trace_json": trace_json,
+    }
+
+
 def _serialize_template(t) -> dict:
     """Safe serialization of a TaskTemplate for client consumption."""
     from server.lesson_mode import load_json as _lj
@@ -2724,6 +3574,7 @@ def _serialize_template(t) -> dict:
         "id": t.id,
         "title": t.title,
         "oge_task_number": t.oge_task_number,
+        "exam_task_number": t.exam_task_number,
         "difficulty": t.difficulty or "easy",
         "task_family": t.widget_type or "",
         "slots": tj.get("slots", []),
@@ -3418,19 +4269,15 @@ def export_excel(
 @app.post("/submissions", status_code=201)
 def create_submission(
     payload: SubmissionRequest,
-    background_tasks: BackgroundTasks,
     db: DBSession = Depends(get_db),
 ):
-    """Accepts a student's solution, persists it immediately, and queues AI feedback generation."""
+    """Accepts a student's solution and persists it immediately."""
     session = db.query(SessionModel).filter(SessionModel.id == payload.session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     if session.status != "active":
         raise HTTPException(status_code=409, detail="Session is already ended")
 
-    task = db.query(Task).filter(Task.id == payload.task_id).first() if payload.task_id else None
-
-    # [LOGIC-ANCHOR] Persist first, generate feedback second — work is never lost even if Gemini fails.
     submission = Submission(
         session_id=payload.session_id,
         task_id=payload.task_id,
@@ -3440,29 +4287,17 @@ def create_submission(
     db.commit()
     db.refresh(submission)
 
-    # [AI-INTERACTION] Queue the Gemini call — student gets instant "Accepted" without waiting for the LLM.
-    background_tasks.add_task(
-        _generate_and_save_feedback,
-        submission_id=submission.id,
-        solution_text=payload.solution_text,
-        task_type=task.task_type or "" if task else "",
-        task_analysis=task.ai_analysis or "" if task else "",
-    )
-
     return {"submission_id": submission.id, "status": "received"}
 
 
 @app.get("/submissions/{submission_id}/feedback")
 def get_submission_feedback(submission_id: int, db: DBSession = Depends(get_db)):
-    """Polls for AI feedback on a submitted solution."""
+    """Legacy endpoint — AI feedback removed. Returns empty feedback."""
     submission = db.query(Submission).filter(Submission.id == submission_id).first()
     if not submission:
         raise HTTPException(status_code=404, detail="Submission not found")
 
-    if submission.ai_feedback is None:
-        return {"ready": False, "feedback": None}
-
-    return {"ready": True, "feedback": submission.ai_feedback}
+    return {"ready": True, "feedback": None}
 
 
 @app.get("/admin/sessions/{session_id}/submissions")

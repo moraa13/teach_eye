@@ -443,7 +443,7 @@ EGE_TEMPLATES = [
             },
             {
                 "id": "question_kind", "label": "Что найти", "type": "enum",
-                "options": ["shortest_length", "count_shortest"],
+                "options": ["shortest_length", "count_shortest", "letter_match"],
                 "default": "shortest_length",
             },
             {"id": "source", "label": "Источник", "type": "computed"},
@@ -731,16 +731,6 @@ EGE_TEMPLATES = [
 # kompege data — formulations follow the standard FIPI wording.
 _EGE_PLACEHOLDER_SPECS: list[tuple[int, str, str, str, str]] = [
     (
-        2, "ege-truth-table",
-        "Таблицы истинности логических функций",
-        "Миша заполнял таблицу истинности функции F=(x∨y)∧¬(y≡z)∧¬w, но успел "
-        "заполнить лишь фрагмент из трёх различных её строк, даже не указав, "
-        "какому столбцу таблицы соответствует каждая из переменных w, x, y, z. "
-        "Определите, какому столбцу таблицы соответствует каждая из переменных "
-        "w, x, y, z.",
-        "Буквы в ответе пишите подряд, никаких разделителей между буквами ставить не нужно.",
-    ),
-    (
         3, "ege-db-multi",
         "Реляционные базы данных",
         "В файле приведён фрагмент базы данных «Кондитерские изделия» о поставках "
@@ -930,6 +920,48 @@ def _placeholder_template(num: int, family: str, title: str, stem_text: str, que
 EGE_TEMPLATES.extend(
     _placeholder_template(n, f, t, stem, q) for n, f, t, stem, q in _EGE_PLACEHOLDER_SPECS
 )
+
+
+def _ege_truth_table_template() -> dict:
+    """EGE №2 — truth-table permutation puzzle. Teacher edits the Boolean
+    expression and the partially-revealed table via TruthTableBuilder; the
+    resolver re-validates and computes the unique permutation answer."""
+    default_puzzle = (
+        '{"rows":['
+        '{"cells":[1,null,1,null],"F":1},'
+        '{"cells":[0,1,null,0],"F":1},'
+        '{"cells":[null,1,1,0],"F":1}'
+        '],"answer":"zyxw","vars":["w","x","y","z"]}'
+    )
+    return {
+        "exam_task_number": 2,
+        "task_family": "ege-truth-table",
+        "topic_slug": None,
+        "title": "ЕГЭ №2 — Таблицы истинности логических функций",
+        "difficulty": "medium",
+        "stem_template": (
+            "Миша заполнял таблицу истинности функции {expression}, но успел "
+            "заполнить лишь фрагмент из трёх различных её строк, даже не указав, "
+            "какому столбцу таблицы соответствует каждая из переменных w, x, y, z.\n\n"
+            "{puzzle_html}\n\n"
+            "Определите, какому столбцу таблицы соответствует каждая из переменных "
+            "w, x, y, z."
+        ),
+        "question": "Буквы в ответе пишите подряд, никаких разделителей между буквами ставить не нужно.",
+        "answer_format": "строка",
+        "answer_verify": {"verify_kind": "exact", "verify_meta": {"casefold": True}},
+        "slots": [
+            {"id": "expression", "label": "Логическое выражение", "type": "text",
+             "default": "F=(x∨y)∧¬(y≡z)∧¬w"},
+            {"id": "puzzle", "label": "Таблица истинности", "type": "truth_table_builder",
+             "default": default_puzzle},
+            {"id": "puzzle_html", "label": "HTML таблицы", "type": "computed"},
+            {"id": "expected_answer", "label": "Ответ", "type": "computed"},
+        ],
+    }
+
+
+EGE_TEMPLATES.append(_ege_truth_table_template())
 
 
 def _get_topic_id(db, slug: str | None) -> int | None:

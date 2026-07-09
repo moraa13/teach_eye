@@ -25,7 +25,11 @@ export default function LessonCard({
 
   const sceneCount = lesson.scenes?.length ?? 0;
   const widgetCount =
-    lesson.scenes?.reduce((s, sc) => s + (sc.widgets?.length ?? 0), 0) ?? 0;
+    lesson.scenes?.reduce((s, sc) => {
+      const directWidgets = sc.widgets?.length ?? 0;
+      const textBlockWidgets = sc.text_blocks?.reduce((sum, block) => sum + (block.widget_ids?.length ?? 0), 0) ?? 0;
+      return s + directWidgets + textBlockWidgets;
+    }, 0) ?? 0;
 
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
@@ -91,7 +95,7 @@ export default function LessonCard({
             )}
           </div>
           {lesson.grade_band && (
-            <span className="shrink-0 text-[11px] font-bold text-brand-600 bg-brand-50 rounded-lg px-2 py-0.5">
+            <span className="shrink-0 text-[11px] font-bold text-brand-600 bg-brand-500/15 rounded-lg px-2 py-0.5">
               {lesson.grade_band} кл.
             </span>
           )}

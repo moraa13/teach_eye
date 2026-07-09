@@ -1,6 +1,7 @@
 import type { Edge, Node } from "reactflow";
 import type { BoardNodeData } from "../../stores/board";
 import type { Lesson, Scene } from "../../types";
+import { migrateZeroPositions, needsMigration } from "../lesson/sceneLayout";
 
 // Per-scene board blobs: each scene has its own layout.board with task/note/comment/text nodes.
 // Legacy format (all nodes in scenes[0] with scene-ноды) is migrated via splitLegacyBlob().
@@ -32,13 +33,15 @@ export function serializeNode(node: Node<BoardNodeData>): SerializedNode {
 export function readBoardBlob(lesson: Lesson): BoardBlob | null {
   const layout = lesson.scenes?.[0]?.layout as { board?: BoardBlob } | undefined;
   const blob = layout?.board;
-  return blob && Array.isArray(blob.nodes) ? blob : null;
+  if (!blob || !Array.isArray(blob.nodes)) return null;
+  return needsMigration(blob) ? migrateZeroPositions(blob) : blob;
 }
 
 export function readSceneBlob(scene: Scene): BoardBlob | null {
   const layout = scene.layout as { board?: BoardBlob } | undefined;
   const blob = layout?.board;
-  return blob && Array.isArray(blob.nodes) ? blob : null;
+  if (!blob || !Array.isArray(blob.nodes)) return null;
+  return needsMigration(blob) ? migrateZeroPositions(blob) : blob;
 }
 
 export function isLegacyFormat(lesson: Lesson): boolean {

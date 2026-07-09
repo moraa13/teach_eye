@@ -1282,8 +1282,47 @@ def _answer_ege_network_mask(resolved: dict) -> str:
 
 # ── EGE №1: Information model — shortest/count paths on a graph ──────────────
 
+def _ege_graph_letter_match(nodes: list, edges: list, query_letters: list) -> str:
+    """Canonical EGE №1: match schema letters to table numbers.
+
+    The reference task hands the student (a) a schema with letter-named vertices and
+    (b) an adjacency table with numbered rows/cols. The student infers which number
+    corresponds to which letter from structure alone.
+
+    Canonical numbering used here: sort vertices by (degree ASC, sorted_neighbor_degrees ASC).
+    The task is well-posed only when every vertex has a unique signature — otherwise
+    the answer would be ambiguous; we return "" so the constructor preview surfaces it.
+
+    Returns the numbers for the query letters in ascending order of the letter names,
+    concatenated without separators ("35" for letters whose numbers are 3 and 5).
+    """
+    if not nodes or not query_letters:
+        return ""
+    # Build undirected adjacency. Edges may be 2-tuples or 3-tuples (weight ignored here).
+    adj: dict[str, list[str]] = {n: [] for n in nodes}
+    for e in edges:
+        if len(e) < 2:
+            continue
+        u, v = str(e[0]), str(e[1])
+        if u not in adj or v not in adj or u == v:
+            continue
+        adj[u].append(v)
+        adj[v].append(u)
+    # Signature: (own degree, sorted neighbor degrees) — graph-isomorphism-friendly for
+    # the small, well-posed FIPI graphs (canonical EGE №1 always has a unique solution).
+    sig = {n: (len(adj[n]), tuple(sorted(len(adj[m]) for m in adj[n]))) for n in nodes}
+    if len(set(sig.values())) != len(nodes):
+        return ""  # ambiguous → caller (preview) surfaces empty answer to teacher
+    ordered = sorted(nodes, key=lambda n: (sig[n], n))
+    number_of = {n: i + 1 for i, n in enumerate(ordered)}
+    queried = [q for q in query_letters if q in number_of]
+    if not queried:
+        return ""
+    return "".join(str(number_of[q]) for q in sorted(queried))
+
+
 def _resolve_ege_graph_shortest(slots: dict) -> dict:
-    """Reuses the OGE-4 graph_builder. Question kind picks length vs count of paths."""
+    """Reuses the OGE-4 graph_builder. Question kind picks length vs count vs letter-match."""
     cfg = _loadj(slots.get("graph_json"), None)
     qkind = slots.get("question_kind") or "shortest_length"
     if not (cfg and cfg.get("nodes")):
@@ -1292,6 +1331,9 @@ def _resolve_ege_graph_shortest(slots: dict) -> dict:
     edges = cfg.get("edges", [])
     source = cfg.get("source") or nodes[0]
     target = cfg.get("target") or nodes[-1]
+    if qkind == "letter_match":
+        ans = _ege_graph_letter_match(nodes, edges, cfg.get("question_letters") or [])
+        return {**slots, "_answer": ans}
     if qkind == "count_shortest":
         # Modified Dijkstra that also counts how many minimal-cost paths reach each node.
         import heapq
@@ -1653,6 +1695,50 @@ def _answer_ege_file_tuples(resolved: dict) -> str:
     return resolved.get("_answer", "")
 
 
+# ── EGE №2: Truth-table permutation puzzle ───────────────────────────────────
+
+def _resolve_ege_truth_table(slots: dict) -> dict:
+    """Slots: expression (str), puzzle (JSON string with rows + answer).
+
+    Validates the puzzle against the expression: parses the expression, recomputes
+    the unique permutation, and renders the table HTML for stem injection. If the
+    teacher hasn't built a puzzle yet (placeholder default), falls back to a blank.
+    """
+    from server.logic.truth_table import (
+        find_permutation, full_table, render_puzzle_html,
+    )
+
+    expr = (slots.get("expression") or "").strip()
+    puzzle_raw = slots.get("puzzle") or ""
+    puzzle = _loadj(puzzle_raw, None) if isinstance(puzzle_raw, str) else puzzle_raw
+    if not isinstance(puzzle, dict):
+        puzzle = {}
+
+    answer = ""
+    puzzle_html = ""
+    if expr and isinstance(puzzle.get("rows"), list) and puzzle["rows"]:
+        try:
+            vars_, full = full_table(expr)
+            recomputed = find_permutation(puzzle["rows"], full, vars_)
+            answer = recomputed or (puzzle.get("answer") or "")
+            puzzle_html = render_puzzle_html(puzzle)
+        except (ValueError, KeyError, RuntimeError):
+            answer = puzzle.get("answer") or ""
+            puzzle_html = render_puzzle_html(puzzle)
+
+    return {
+        **slots,
+        "expression": expr,
+        "puzzle_html": puzzle_html,
+        "expected_answer": answer,
+        "_answer": answer,
+    }
+
+
+def _answer_ege_truth_table(resolved: dict) -> str:
+    return resolved.get("_answer", "") or resolved.get("expected_answer", "")
+
+
 # ---------------------------------------------------------------------------
 # Dispatch tables
 # ---------------------------------------------------------------------------
@@ -1677,6 +1763,7 @@ _RESOLVERS = {
     "ege-bit-encoding":    _resolve_ege_bit_encoding,
     "ege-bases-poly":      _resolve_ege_bases_poly,
     "ege-file-tuples":     _resolve_ege_file_tuples,
+    "ege-truth-table":     _resolve_ege_truth_table,
 }
 
 _ANSWER_COMPUTERS = {
@@ -1699,6 +1786,7 @@ _ANSWER_COMPUTERS = {
     "ege-bit-encoding":    _answer_ege_bit_encoding,
     "ege-bases-poly":      _answer_ege_bases_poly,
     "ege-file-tuples":     _answer_ege_file_tuples,
+    "ege-truth-table":     _answer_ege_truth_table,
 }
 
 # ---------------------------------------------------------------------------

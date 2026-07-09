@@ -14,10 +14,11 @@ export default function RequireRole({ role, children }: Props) {
   const loc = useLocation();
 
   if (!auth) {
-    return <Navigate to="/" replace state={{ from: loc.pathname }} />;
+    const loginPath = role === "teacher" ? "/teacher/login" : "/student/login";
+    return <Navigate to={loginPath} replace state={{ from: `${loc.pathname}${loc.search}` }} />;
   }
   if (auth.profile.role !== role) {
-    const home = auth.profile.role === "teacher" ? "/teacher/board" : "/student/cabinet";
+    const home = auth.profile.role === "teacher" ? "/" : "/student/cabinet";
     return <Navigate to={home} replace />;
   }
   return <>{children}</>;

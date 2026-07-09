@@ -13,9 +13,107 @@ from __future__ import annotations
 from typing import Any
 
 from server import template_engine
-from server.lesson_mode import load_json
+from server.ingestion.pipeline import compute_content_hash
+from server.lesson_mode import dump_json, load_json
 from server.models import Task
 from shared.task_verify import check_answer
+
+
+# ── Freeform task creation (shared by /bank/tasks/freeform and seed_materials) ─
+# Kept here so the endpoint and the seed agree on what a "freeform" task row looks like —
+# they used to drift (the seed hand-rolled an almost-identical Task object).
+
+def create_freeform_task(
+    db,
+    *,
+    title: str,
+    stem_html: str,
+    answer: str,
+    answer_type: str = "short",
+    widget_type: str = "freeform_short",
+    widget_config: dict | None = None,
+    oge_task_number: int | None = None,
+    difficulty: str = "easy",
+    task_source: str = "freeform",
+) -> Task:
+    """Creates (or reuses) a published Task carrying free rich-text content.
+
+    Idempotency: keyed by Task.content_hash (sha256 of normalized stem + answer). Two callers asking
+    for the same content get the same row — so re-running the materials seed never duplicates the
+    task bank.
+    """
+    spec = {
+        "stem_html": stem_html,
+        "answer_type": answer_type,
+        "canonical_answer": answer,
+        "widget_config": widget_config or {},
+    }
+    content_hash = compute_content_hash(stem_html, answer)
+    existing = db.query(Task).filter(Task.content_hash == content_hash).first()
+    if existing:
+        return existing
+    task = Task(
+        title=title,
+        oge_task_number=oge_task_number,
+        difficulty=difficulty,
+        task_spec_json=dump_json(spec),
+        answer_format=answer_type,
+        canonical_answer=answer,
+        verify_kind="exact" if answer_type == "short" else "none",
+        bank_status="published",
+        task_source=task_source,
+        content_hash=content_hash,
+    )
+    db.add(task)
+    db.flush()
+    return task
+
+
+def load_freeform_task(task: Task) -> dict:
+    """Reverses create_freeform_task — pulls the fields the editor needs to prefill."""
+    spec = load_json(task.task_spec_json, {}) or {}
+    return {
+        "id": task.id,
+        "title": task.title or "",
+        "oge_task_number": task.oge_task_number,
+        "difficulty": task.difficulty or "easy",
+        "stem_html": spec.get("stem_html") or "",
+        "answer_type": spec.get("answer_type") or task.answer_format or "short",
+        "answer": spec.get("canonical_answer") or task.canonical_answer or "",
+        "widget_config": spec.get("widget_config") or {},
+    }
+
+
+def update_freeform_task(
+    db,
+    task: Task,
+    *,
+    title: str,
+    stem_html: str,
+    answer: str,
+    answer_type: str,
+    widget_config: dict | None = None,
+    oge_task_number: int | None = None,
+    difficulty: str = "easy",
+) -> Task:
+    """Updates an existing freeform task in place. Mirrors create_freeform_task's spec shape."""
+    spec = {
+        "stem_html": stem_html,
+        "answer_type": answer_type,
+        "canonical_answer": answer,
+        "widget_config": widget_config or {},
+    }
+    task.title = title
+    task.oge_task_number = oge_task_number
+    task.difficulty = difficulty
+    task.task_spec_json = dump_json(spec)
+    task.answer_format = answer_type
+    task.canonical_answer = answer
+    task.verify_kind = "exact" if answer_type == "short" else "none"
+    task.content_hash = compute_content_hash(stem_html, answer)
+    db.flush()
+    return task
+
 
 # Reward (in tenths of a star) suggested per difficulty when a task doesn't carry its own.
 _DIFFICULTY_REWARD_TENTHS = {"easy": 2, "medium": 3, "hard": 4}
@@ -35,8 +133,8 @@ def _student_prompt(task: Task) -> str:
     """Builds the text shown to the student from the task spec, never leaking the answer.
 
     Prefers the structured spec's stem + question; falls back to the title. The teacher's analysis
-    (ai_analysis) and any solution data are intentionally excluded — those can seed hints later, but
-    must never be dumped wholesale into what the student sees.
+    (ai_analysis) and any solution data are intentionally excluded — those could seed hints in the
+    future, but must never be dumped wholesale into what the student sees.
     """
     spec = load_json(task.task_spec_json, {}) or {}
     stem = (spec.get("stem") or "").strip()
@@ -44,6 +142,10 @@ def _student_prompt(task: Task) -> str:
     parts = [p for p in (stem, question) if p]
     if parts:
         return "\n\n".join(parts)
+    # Freeform / scraped tasks (e.g. КЕГЭ) keep their content as rich HTML in stem_html — the widget
+    # has a separate field for that. Here we just need *some* non-empty prompt for legacy callers.
+    if (spec.get("stem_html") or "").strip():
+        return ""
     return (task.title or "Задание").strip()
 
 
@@ -74,13 +176,24 @@ def _task_family_and_slots(task: Task) -> tuple[str, dict[str, Any]]:
 
 
 def _base_config(task: Task) -> dict[str, Any]:
+    # `verify_kind == "none"` means the task is open-ended (reading-comprehension question,
+    # a book-imported "report" prompt, etc.) — there's no automated check at all, and the
+    # widget UX must NOT pretend there is one (auto-grading would always return `correct: false`,
+    # which surfaces as "неверно" on every answer the student types).
+    auto_graded = (task.verify_kind or "none").lower() != "none"
+    spec = load_json(task.task_spec_json, {}) or {}
     return {
         "task_id": task.id,
         "prompt": _student_prompt(task),
+        "stem_html": spec.get("stem_html") or "",
         "answer_format": task.answer_format or "",
         "oge_task_number": task.oge_task_number,
         "reward_tenths": reward_tenths_for(task),
-        "server_graded": True,  # the runtime must POST the answer for grading, not check locally
+        # Kept for backwards compat — widget code that read `server_graded` continues to work.
+        "server_graded": auto_graded,
+        # New explicit flag: when False, the widget shows a self-check / "ответ зафиксирован"
+        # UX and never hits POST /bank/tasks/.../grade.
+        "auto_graded": auto_graded,
     }
 
 

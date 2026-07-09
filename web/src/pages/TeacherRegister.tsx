@@ -1,17 +1,19 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import { authApi } from "../api";
 import { useSessionStore } from "../stores/session";
 
 export default function TeacherRegister() {
   const nav = useNavigate();
+  const loc = useLocation();
   const { setAuth } = useSessionStore();
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const from = ((loc.state as { from?: string } | null)?.from || "/teacher/library");
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -30,7 +32,7 @@ export default function TeacherRegister() {
     try {
       const { token, profile } = await authApi.teacherRegister(name, password);
       setAuth({ token, profile });
-      nav("/teacher/board", { replace: true });
+      nav(from, { replace: true });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "";
       if (message.includes("409")) {
@@ -54,7 +56,7 @@ export default function TeacherRegister() {
       >
         <div className="text-center mb-6">
           <h1 className="text-2xl font-bold text-brand-700 tracking-tight">Регистрация учителя</h1>
-          <p className="text-surface-700 mt-1 text-sm">Создайте аккаунт для работы с TeachEye</p>
+          <p className="text-surface-700 mt-1 text-sm">Создайте аккаунт для работы с Метод548</p>
         </div>
 
         <input
@@ -96,7 +98,7 @@ export default function TeacherRegister() {
           Уже есть аккаунт?{" "}
           <button
             type="button"
-            onClick={() => nav("/teacher/login")}
+            onClick={() => nav("/teacher/login", { state: { from } })}
             className="text-brand-600 hover:text-brand-700 font-medium"
           >
             Войти

@@ -6,7 +6,14 @@ import { useSessionStore } from "../stores/session";
 import WidgetHost from "../widgets/WidgetHost";
 import RichText, { RevealText } from "../components/lesson/RichText";
 import SpotlightView from "../components/SpotlightView";
-import type { LessonRun, Scene, Widget } from "../types";
+import Whiteboard from "../components/Whiteboard";
+import LiveBoardStudent from "../components/board/LiveBoardStudent";
+import { CANVAS_W, buildOrderedWidgetsFromScene } from "../components/lesson/sceneLayout";
+import { blockStyleClasses, blockWidth } from "../components/lesson/blockStyles";
+import BookImageBlock from "../components/lesson/BookImageBlock";
+import TableBlock from "../components/lesson/TableBlock";
+import CodeBlock from "../components/lesson/CodeBlock";
+import type { LessonRun, Scene, Widget, TextBlock, ImageBlock, TableBlockData, CodeBlockData } from "../types";
 
 const POLL_MS = 2500;
 
@@ -21,8 +28,6 @@ function collectSolvedIds(progress: Record<string, Record<string, unknown>> | un
   }
   return ids;
 }
-
-type WidgetStatus = "solved" | "active" | "skipped" | "locked";
 
 export default function StudentSession() {
   const nav = useNavigate();
@@ -42,7 +47,7 @@ export default function StudentSession() {
   const [navigating, setNavigating] = useState(false);
   const [syllabusOpen, setSyllabusOpen] = useState(false);
   const [guestSummary, setGuestSummary] = useState(false);
-
+  const [whiteboardOpen, setWhiteboardOpen] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
@@ -74,26 +79,14 @@ export default function StudentSession() {
     } catch {/* ignore polling errors */ }
   }
 
-  const widgets = scene?.widgets ?? [];
-  const textBlocks = scene?.text_blocks ?? [];
+  const allTextBlocks = scene?.text_blocks ?? [];
+
+  const visibleBlockIndex = run?.teacher_state?.visible_block_index ?? 0;
 
   const orderedWidgets = useMemo(() => {
-    if (textBlocks.length > 0) {
-      const result: Widget[] = [];
-      for (const block of textBlocks) {
-        for (const wid of block.widget_ids) {
-          const w = widgets.find((w) => w.id === wid);
-          if (w) result.push(w);
-        }
-      }
-      const inBlocks = new Set(textBlocks.flatMap((b) => b.widget_ids));
-      for (const w of widgets) {
-        if (!inBlocks.has(w.id)) result.push(w);
-      }
-      return result;
-    }
-    return widgets;
-  }, [widgets, textBlocks]);
+    if (!scene) return [];
+    return buildOrderedWidgetsFromScene(scene);
+  }, [scene]);
 
   useEffect(() => {
     setScene(scenes[mySceneIdx] ?? null);
@@ -180,8 +173,8 @@ export default function StudentSession() {
   }
 
   function handleSkip() {
-    const activeIdx = orderedWidgets.findIndex((w) => w.id === activeWidgetId);
-    const nextUnsolved = orderedWidgets.findIndex((w, i) => i > activeIdx && !solvedIds.has(w.id));
+    const skipIdx = orderedWidgets.findIndex((w) => w.id === activeWidgetId);
+    const nextUnsolved = orderedWidgets.findIndex((w, i) => i > skipIdx && !solvedIds.has(w.id));
     if (nextUnsolved >= 0) {
       setActiveWidgetId(orderedWidgets[nextUnsolved].id);
       setRevealedCount((prev) => Math.max(prev, nextUnsolved + 1));
@@ -189,11 +182,12 @@ export default function StudentSession() {
     setStreak(0);
   }
 
-  function handleWidgetClick(w: Widget) {
-    if (solvedIds.has(w.id)) return;
-    const idx = orderedWidgets.findIndex((ow) => ow.id === w.id);
-    if (idx >= revealedCount) return;
-    setActiveWidgetId(w.id);
+  function handleDropZoneDragOver(e: React.DragEvent) {
+    e.preventDefault();
+  }
+
+  function handleDropZoneDrop(e: React.DragEvent) {
+    e.preventDefault();
   }
 
   if (!student) return null;
@@ -203,15 +197,7 @@ export default function StudentSession() {
   const canGoBack = mySceneIdx > 0;
   const canGoNext = isHomeworkMode ? mySceneIdx < scenes.length - 1 : mySceneIdx < highestUnlocked;
 
-  function getWidgetStatus(w: Widget, idx: number): WidgetStatus {
-    if (solvedIds.has(w.id)) return "solved";
-    if (w.id === activeWidgetId) return "active";
-    if (idx < revealedCount) return "skipped";
-    return "locked";
-  }
-
   const activeWidget = orderedWidgets.find((w) => w.id === activeWidgetId) ?? null;
-  const activeIdx = activeWidget ? orderedWidgets.findIndex((w) => w.id === activeWidget.id) : -1;
 
   return (
     <div className="h-screen bg-surface-50 flex flex-col overflow-hidden">
@@ -222,10 +208,20 @@ export default function StudentSession() {
         </div>
         <div className="flex items-center gap-3">
           <button
+            onClick={() => setWhiteboardOpen(!whiteboardOpen)}
+            className={`text-sm px-3 py-1.5 rounded-lg border transition-colors ${
+              whiteboardOpen
+                ? "border-emerald-400 bg-emerald-50 text-emerald-600"
+                : "border-surface-200 text-surface-700 hover:border-emerald-400"
+            }`}
+          >
+            {whiteboardOpen ? "✏️ Черновик" : "✏️ Черновик"}
+          </button>
+          <button
             onClick={() => setSyllabusOpen(!syllabusOpen)}
             className={`text-sm px-3 py-1.5 rounded-lg border transition-colors ${
               syllabusOpen
-                ? "border-brand-400 bg-brand-50 text-brand-600"
+                ? "border-brand-400 bg-brand-500/15 text-brand-600"
                 : "border-surface-200 text-surface-700 hover:border-brand-400"
             }`}
           >
@@ -256,6 +252,18 @@ export default function StudentSession() {
           </button>
         </div>
       </header>
+
+      <AnimatePresence>
+        {whiteboardOpen && (
+          <Whiteboard onClose={() => setWhiteboardOpen(false)} />
+        )}
+      </AnimatePresence>
+
+      <LiveBoardStudent
+        runId={student.runId}
+        active={run?.teacher_state?.board_active ?? false}
+        page={run?.teacher_state?.board_page ?? 0}
+      />
 
       <AnimatePresence>
         {syllabusOpen && (
@@ -301,7 +309,7 @@ export default function StudentSession() {
                         disabled={isLocked}
                         className={`w-full text-left rounded-xl border-2 p-3 transition-all ${
                           isCurrent
-                            ? "border-brand-400 bg-brand-50"
+                            ? "border-brand-400 bg-brand-500/15"
                             : isCompleted
                               ? "border-emerald-300 bg-emerald-50"
                               : isLocked
@@ -311,7 +319,7 @@ export default function StudentSession() {
                       >
                         <div className="flex items-center gap-2">
                           <span className={`w-6 h-6 rounded-lg flex items-center justify-center text-xs font-bold shrink-0 ${
-                            isCurrent ? "bg-brand-500 text-white" : isCompleted ? "bg-emerald-400 text-white" : isLocked ? "bg-surface-200 text-surface-500" : "bg-brand-50 text-brand-600"
+                            isCurrent ? "bg-brand-500 text-white" : isCompleted ? "bg-emerald-400 text-white" : isLocked ? "bg-surface-200 text-surface-500" : "bg-brand-500/15 text-brand-600"
                           }`}>
                             {isCompleted ? "✓" : isLocked ? "🔒" : idx + 1}
                           </span>
@@ -352,7 +360,7 @@ export default function StudentSession() {
             exit={{ height: 0, opacity: 0 }}
             className="overflow-hidden shrink-0"
           >
-            <div className="bg-brand-50 border-b border-brand-200 px-4 py-2.5 flex items-center gap-2">
+            <div className="bg-brand-500/15 border-b border-brand-200 px-4 py-2.5 flex items-center gap-2">
               <span className="text-sm"></span>
               <p className="text-sm text-brand-700 font-medium flex-1">{liveComment}</p>
             </div>
@@ -459,174 +467,57 @@ export default function StudentSession() {
           </motion.div>
         </div>
       ) : (
-        <div className="flex-1 flex overflow-hidden">
-          {/* Left: Active widget (70%) */}
-          <div className="w-[70%] flex flex-col border-r border-surface-200 overflow-hidden">
-            <div className="px-6 py-4 border-b border-surface-100 bg-white shrink-0">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-surface-700">
-                  Задание {solvedCount + 1} из {totalWidgets}
-                </span>
-                <span className="text-xs text-surface-500">
-                  {solvedCount} решено
-                </span>
-              </div>
-              <div className="flex gap-1 mt-2">
-                {orderedWidgets.map((w, i) => (
-                  <div
-                    key={w.id}
-                    className={`flex-1 h-1 rounded-full transition-colors ${
-                      solvedIds.has(w.id)
-                        ? "bg-emerald-400"
-                        : w.id === activeWidgetId
-                          ? "bg-brand-500"
-                          : i < revealedCount
-                            ? "bg-surface-300"
-                            : "bg-surface-200"
-                    }`}
-                  />
-                ))}
-              </div>
+        <div
+          className="flex-1 flex flex-col overflow-hidden"
+          onDragOver={handleDropZoneDragOver}
+          onDrop={handleDropZoneDrop}
+        >
+          <div className="px-6 py-3 border-b border-surface-100 bg-white shrink-0">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-surface-700">
+                Задание {solvedCount + 1} из {totalWidgets}
+              </span>
+              <span className="text-xs text-surface-500">
+                {solvedCount} решено
+              </span>
             </div>
-
-            <div className="flex-1 overflow-y-auto p-6">
-              {textBlocks.length > 0 && (
-                <div className="mb-4 space-y-3">
-                  {textBlocks.map((block, i) => (
-                    <div key={block.id || `block-${i}`} className="rounded-xl bg-surface-50 border border-surface-200 p-4">
-                      {block.reveal ? (
-                        <RevealText
-                          text={block.text}
-                          delayMs={block.reveal_delay_ms ?? 2000}
-                          className={block.variant === "heading" ? "text-base font-bold text-surface-900" : ""}
-                        />
-                      ) : (
-                        <RichText
-                          text={block.text}
-                          className={block.variant === "heading" ? "text-base font-bold text-surface-900" : ""}
-                        />
-                      )}
-                      {block.images && block.images.length > 0 && (
-                        <div className="mt-2 flex gap-2 flex-wrap">
-                          {block.images.map((url, i) => (
-                            <img key={i} src={url} alt="" className="max-h-32 rounded-lg border border-surface-200 object-contain" />
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <AnimatePresence mode="wait">
-                {activeWidget ? (
-                  <motion.div
-                    key={activeWidget.id}
-                    initial={{ opacity: 0, y: 20 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -20 }}
-                    transition={{ duration: 0.3 }}
-                    className={`rounded-2xl border-2 p-6 ${
-                      feedbackState === "correct"
-                        ? "border-emerald-400 bg-emerald-50"
-                        : feedbackState === "wrong"
-                          ? "border-rose-400 bg-rose-50"
-                          : "border-brand-200 bg-white"
-                    }`}
-                  >
-                    <div className="flex items-center gap-3 mb-4">
-                      <span className="w-10 h-10 rounded-xl bg-brand-500 text-white flex items-center justify-center text-sm font-bold">
-                        {(activeWidget.config.oge_task_number as number | null) ? `№${activeWidget.config.oge_task_number}` : (activeIdx + 1)}
-                      </span>
-                      <div className="flex-1 min-w-0">
-                        <p className="text-base font-semibold text-surface-900 truncate">
-                          {activeWidget.title}
-                        </p>
-                        <p className="text-xs text-surface-700">
-                          {String(activeWidget.config.answer_format ?? "")}
-                        </p>
-                      </div>
-                    </div>
-
-                    <WidgetHost
-                      widget={activeWidget}
-                      mode="play"
-                      onCorrect={() => handleCorrect(activeWidget.id)}
-                      onWrong={handleWrong}
-                      lessonRunId={run?.id}
-                      sceneId={scene?.id}
-                    />
-
-                    <div className="mt-4 flex justify-end">
-                      <button
-                        onClick={handleSkip}
-                        className="text-sm text-surface-500 hover:text-surface-700 underline"
-                      >
-                        Пропустить →
-                      </button>
-                    </div>
-                  </motion.div>
-                ) : (
-                  <motion.div
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    className="text-center py-12"
-                  >
-                    <p className="text-4xl mb-3">🎉</p>
-                    <p className="text-lg font-semibold text-emerald-600">Сцена пройдена!</p>
-                    <p className="text-sm text-surface-700 mt-2">Перейди к следующей сцене</p>
-                  </motion.div>
-                )}
-              </AnimatePresence>
+            <div className="flex gap-1 mt-2">
+              {orderedWidgets.map((w, i) => (
+                <div
+                  key={w.id}
+                  className={`flex-1 h-1 rounded-full transition-colors ${
+                    solvedIds.has(w.id)
+                      ? "bg-emerald-400"
+                      : w.id === activeWidgetId
+                        ? "bg-brand-500"
+                        : i < revealedCount
+                          ? "bg-surface-300"
+                          : "bg-surface-200"
+                  }`}
+                />
+              ))}
             </div>
           </div>
 
-          {/* Right: Widget list (30%) */}
-          <div className="w-[30%] flex flex-col bg-white overflow-hidden">
-            <div className="px-4 py-3 border-b border-surface-100 shrink-0">
-              <p className="text-xs font-semibold text-surface-700 uppercase tracking-wide">
-                Задания сцены
-              </p>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-3 space-y-2">
-              {orderedWidgets.map((w, idx) => {
-                const status = getWidgetStatus(w, idx);
-                const isSolved = status === "solved";
-                const isActive = status === "active";
-                const isLocked = status === "locked";
-
-                return (
-                  <button
-                    key={w.id}
-                    onClick={() => !isSolved && !isLocked && handleWidgetClick(w)}
-                    disabled={isSolved || isLocked}
-                    className={`w-full text-left rounded-xl border-2 p-3 transition-all ${
-                      isSolved
-                        ? "border-emerald-300 bg-emerald-50"
-                        : isActive
-                          ? "border-brand-400 bg-brand-50 shadow-md"
-                          : isLocked
-                            ? "border-surface-200 bg-surface-50 opacity-40 cursor-not-allowed"
-                            : "border-surface-200 bg-white hover:border-brand-300 cursor-pointer"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold shrink-0 ${
-                        isSolved ? "bg-emerald-400 text-white" : isActive ? "bg-brand-500 text-white" : isLocked ? "bg-surface-200 text-surface-500" : "bg-brand-50 text-brand-600"
-                      }`}>
-                        {isSolved ? "✓" : isLocked ? "🔒" : (w.config.oge_task_number as number | null) ? `№${w.config.oge_task_number}` : (idx + 1)}
-                      </span>
-                      <div className="flex-1 min-w-0">
-                        <p className={`text-xs font-medium truncate ${isSolved ? "text-emerald-700" : isLocked ? "text-surface-500" : "text-surface-900"}`}>
-                          {w.title}
-                        </p>
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+          <div className="flex-1 overflow-y-auto">
+            <StudentCanvas
+              textBlocks={allTextBlocks}
+              imageBlocks={scene?.image_blocks ?? []}
+              tableBlocks={scene?.table_blocks ?? []}
+              codeBlocks={scene?.code_blocks ?? []}
+              visibleBlockIndex={visibleBlockIndex}
+              orderedWidgets={orderedWidgets}
+              activeWidgetId={activeWidgetId}
+              activeWidget={activeWidget}
+              solvedIds={solvedIds}
+              revealedCount={revealedCount}
+              feedbackState={feedbackState}
+              onCorrect={handleCorrect}
+              onWrong={handleWrong}
+              onSkip={handleSkip}
+              runId={run?.id}
+              sceneId={scene?.id}
+            />
           </div>
         </div>
       )}
@@ -636,7 +527,7 @@ export default function StudentSession() {
           <button
             onClick={() => navigateToScene(mySceneIdx - 1)}
             disabled={!canGoBack || navigating}
-            className="px-4 py-2 rounded-xl border border-surface-200 text-sm font-semibold text-surface-700 hover:border-brand-400 hover:bg-brand-50 disabled:opacity-30 transition-colors"
+            className="px-4 py-2 rounded-xl border border-surface-200 text-sm font-semibold text-surface-700 hover:border-brand-400 hover:bg-brand-500/15 disabled:opacity-30 transition-colors"
           >
             ← Назад
           </button>
@@ -654,6 +545,251 @@ export default function StudentSession() {
           </button>
         </div>
       )}
+    </div>
+  );
+}
+
+function StudentCanvas({
+  textBlocks,
+  visibleBlockIndex,
+  orderedWidgets,
+  activeWidgetId,
+  activeWidget,
+  solvedIds,
+  revealedCount,
+  feedbackState,
+  onCorrect,
+  onWrong,
+  onSkip,
+  runId,
+  sceneId,
+  imageBlocks,
+  tableBlocks,
+  codeBlocks,
+}: {
+  textBlocks: TextBlock[];
+  imageBlocks: ImageBlock[];
+  tableBlocks: TableBlockData[];
+  codeBlocks: CodeBlockData[];
+  visibleBlockIndex: number;
+  orderedWidgets: Widget[];
+  activeWidgetId: number | null;
+  activeWidget: Widget | null;
+  solvedIds: Set<number>;
+  revealedCount: number;
+  feedbackState: "idle" | "correct" | "wrong";
+  onCorrect: (id: number) => void;
+  onWrong: () => void;
+  onSkip: () => void;
+  runId?: number;
+  sceneId?: number;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [scale, setScale] = useState(1);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      setScale(Math.min(1, el.clientWidth / CANVAS_W));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const visibleBlocks = textBlocks
+    .filter((b) => b.order_index <= visibleBlockIndex)
+    .sort((a, b) => {
+      const ay = a.position?.y ?? 0;
+      const ax = a.position?.x ?? 0;
+      const by = b.position?.y ?? 0;
+      const bx = b.position?.x ?? 0;
+      return ay - by || ax - bx;
+    });
+
+  const allPositions = [
+    ...visibleBlocks.map((b) => b.position ?? { x: 0, y: 0 }),
+    ...orderedWidgets.map((w) => w.position ?? { x: 0, y: 0 }),
+    ...imageBlocks.map((im) => im.position ?? { x: 0, y: 0 }),
+    ...tableBlocks.map((tb) => tb.position ?? { x: 0, y: 0 }),
+    ...codeBlocks.map((cb) => cb.position ?? { x: 0, y: 0 }),
+  ];
+  const maxY = allPositions.length > 0 ? Math.max(...allPositions.map((p) => p.y)) : 400;
+  const canvasHeight = maxY + 400;
+
+  const activeIdx = activeWidget ? orderedWidgets.findIndex((w) => w.id === activeWidget.id) : -1;
+
+  return (
+    <div ref={containerRef} className="p-4">
+      <div
+        style={{
+          width: CANVAS_W,
+          minHeight: canvasHeight,
+          transform: `scale(${scale})`,
+          transformOrigin: "top left",
+          position: "relative",
+        }}
+      >
+        {imageBlocks.map((im) => (
+          <div
+            key={`img-${im.id}`}
+            style={{
+              position: "absolute",
+              left: im.position?.x ?? 0,
+              top: im.position?.y ?? 0,
+              width: im.size?.w ?? 320,
+            }}
+          >
+            <BookImageBlock url={im.url} caption={im.caption} alt={im.caption ?? ""} />
+          </div>
+        ))}
+
+        {tableBlocks.map((tb) => (
+          <div
+            key={`tbl-${tb.id}`}
+            style={{
+              position: "absolute",
+              left: tb.position?.x ?? 0,
+              top: tb.position?.y ?? 0,
+              width: tb.size?.w ?? 560,
+            }}
+          >
+            <TableBlock
+              headers={tb.headers}
+              rows={tb.rows}
+              caption={tb.caption}
+              variant={tb.variant}
+            />
+          </div>
+        ))}
+
+        {codeBlocks.map((cb) => (
+          <div
+            key={`code-${cb.id}`}
+            style={{
+              position: "absolute",
+              left: cb.position?.x ?? 0,
+              top: cb.position?.y ?? 0,
+              width: cb.size?.w ?? 560,
+            }}
+          >
+            <CodeBlock code={cb.code} lang={cb.lang} caption={cb.caption} />
+          </div>
+        ))}
+
+        {visibleBlocks.map((block) => (
+          <div
+            key={block.id}
+            style={{
+              position: "absolute",
+              left: block.position?.x ?? 0,
+              top: block.position?.y ?? 0,
+              width: blockWidth((block as any).size, 400),
+            }}
+            className={`rounded-xl border p-4 ${blockStyleClasses((block as any).style, (block as any).fontSize)}`}
+          >
+            {block.reveal ? (
+              <RevealText
+                text={block.text}
+                delayMs={block.reveal_delay_ms ?? 2000}
+                className={block.variant === "heading" ? "text-base font-bold" : ""}
+              />
+            ) : (
+              <RichText
+                text={block.text}
+                className={block.variant === "heading" ? "text-base font-bold" : ""}
+              />
+            )}
+            {block.images && block.images.length > 0 && (
+              <div className="mt-2 flex gap-2 flex-wrap">
+                {block.images.map((url, i) => (
+                  <img key={i} src={url} alt="" className="max-h-32 rounded-lg border border-surface-200 object-contain" />
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+
+        {orderedWidgets.map((w, idx) => {
+          const isActive = w.id === activeWidgetId;
+          const isSolved = solvedIds.has(w.id);
+          const isRevealed = idx < revealedCount;
+
+          if (!isRevealed && !isSolved) return null;
+
+          return (
+            <div
+              key={w.id}
+              style={{
+                position: "absolute",
+                left: w.position?.x ?? 0,
+                top: w.position?.y ?? 0,
+                width: blockWidth((w as any).size, 320),
+              }}
+              className={`rounded-2xl border-2 transition-all ${
+                isSolved
+                  ? "border-emerald-300 bg-emerald-50 p-4"
+                  : isActive
+                    ? feedbackState === "correct"
+                      ? "border-emerald-400 bg-emerald-50 p-4"
+                      : feedbackState === "wrong"
+                        ? "border-rose-400 bg-rose-50 p-4"
+                        : "border-brand-200 bg-white p-4 shadow-lg"
+                    : "border-surface-200 bg-white/60 p-3 opacity-50"
+              }`}
+            >
+              {isActive && activeWidget ? (
+                <>
+                  <div className="flex items-center gap-3 mb-3">
+                    <span className="w-8 h-8 rounded-lg bg-brand-500 text-white flex items-center justify-center text-xs font-bold">
+                      {(activeWidget.config.oge_task_number as number | null) ? `№${activeWidget.config.oge_task_number}` : (activeIdx + 1)}
+                    </span>
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-semibold text-surface-900 truncate">{activeWidget.title}</p>
+                      <p className="text-[10px] text-surface-500">{String(activeWidget.config.answer_format ?? "")}</p>
+                    </div>
+                  </div>
+                  <WidgetHost
+                    widget={activeWidget}
+                    mode="play"
+                    onCorrect={() => onCorrect(activeWidget.id)}
+                    onWrong={onWrong}
+                    lessonRunId={runId}
+                    sceneId={sceneId}
+                  />
+                  <div className="mt-3 flex justify-end">
+                    <button onClick={onSkip} className="text-xs text-surface-500 hover:text-surface-700 underline">
+                      Пропустить
+                    </button>
+                  </div>
+                </>
+              ) : isSolved ? (
+                <div className="flex items-center gap-2">
+                  <span className="w-6 h-6 rounded-full bg-emerald-400 text-white flex items-center justify-center text-xs">✓</span>
+                  <p className="text-xs font-medium text-emerald-700 truncate">{w.title}</p>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <span className="w-6 h-6 rounded-full bg-surface-200 text-surface-500 flex items-center justify-center text-xs font-bold">
+                    {(w.config.oge_task_number as number | null) ? `№${w.config.oge_task_number}` : (idx + 1)}
+                  </span>
+                  <p className="text-xs text-surface-500 truncate">{w.title}</p>
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {activeWidget === null && orderedWidgets.length > 0 && solvedIds.size === orderedWidgets.length && (
+          <div className="absolute inset-0 flex items-center justify-center">
+            <motion.div initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }} className="text-center py-12">
+              <p className="text-4xl mb-3">🎉</p>
+              <p className="text-lg font-semibold text-emerald-600">Сцена пройдена!</p>
+              <p className="text-sm text-surface-700 mt-2">Перейди к следующей сцене</p>
+            </motion.div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

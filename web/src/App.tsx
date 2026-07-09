@@ -9,10 +9,14 @@ import TeacherLive from "./pages/TeacherLive";
 import TeacherRoster from "./pages/teacher/Roster";
 import TeacherStats from "./pages/teacher/Stats";
 import TeacherSchedule from "./pages/teacher/Schedule";
-import TaskEditor from "./pages/teacher/TaskEditor";
+import TeacherProfile from "./pages/teacher/Profile";
+import TeacherSettings from "./pages/teacher/Settings";
+import TaskConstructor from "./pages/teacher/TaskConstructor";
+import Materials from "./pages/teacher/Materials";
+import Textbooks from "./pages/teacher/Textbooks";
 import StudentSession from "./pages/StudentSession";
 import StudentCabinet from "./pages/student/Cabinet";
-import Placeholder from "./pages/teacher/Placeholder";
+import OnboardingAnalysis from "./pages/student/OnboardingAnalysis";
 import RequireRole from "./components/RequireRole";
 import FlyingStar from "./components/FlyingStar";
 
@@ -26,6 +30,7 @@ export default function App() {
       <Route path="/teacher/login" element={<TeacherLogin />} />
       <Route path="/teacher/register" element={<TeacherRegister />} />
       <Route path="/student/login" element={<StudentLogin />} />
+      <Route path="/student/onboarding/analysis" element={<OnboardingAnalysis />} />
 
       {/* Teacher — guarded */}
       <Route element={<RequireRole role="teacher"><Outlet /></RequireRole>}>
@@ -33,15 +38,13 @@ export default function App() {
         <Route path="/teacher/board" element={<TeacherBoard />} />
         <Route path="/teacher/live/:runId" element={<TeacherLive />} />
         <Route path="/teacher/roster" element={<TeacherRoster />} />
-        <Route path="/teacher/profile" element={
-          <Placeholder icon="👤" title="Профиль" description="Личные данные, аватар, изменение пароля" />
-        } />
+        <Route path="/teacher/profile" element={<TeacherProfile />} />
         <Route path="/teacher/stats" element={<TeacherStats />} />
-        <Route path="/teacher/task-editor" element={<TaskEditor />} />
+        <Route path="/teacher/task-editor" element={<TaskConstructor />} />
+        <Route path="/teacher/materials" element={<Materials />} />
+        <Route path="/teacher/textbooks" element={<Textbooks />} />
         <Route path="/teacher/schedule" element={<TeacherSchedule />} />
-        <Route path="/teacher/settings" element={
-          <Placeholder icon="⚙️" title="Настройки" description="Конфигурация сервера, классы, интеграции" />
-        } />
+        <Route path="/teacher/settings" element={<TeacherSettings />} />
       </Route>
 
       {/* Student — guarded */}

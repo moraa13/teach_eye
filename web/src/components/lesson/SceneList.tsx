@@ -53,7 +53,7 @@ export default function SceneList({ scenes, activeIndex, onSelect, onAdd, onReor
   }, []);
 
   return (
-    <div className="w-60 h-full bg-white border-r border-surface-200 flex flex-col">
+    <div className="w-60 h-full bg-surface-50 border-r border-surface-200 flex flex-col">
       <div className="px-4 py-3 border-b border-surface-100">
         <h2 className="text-sm font-semibold text-surface-900">Сцены</h2>
         <p className="text-xs text-surface-500 mt-0.5">{scenes.length} шт.</p>
@@ -83,7 +83,7 @@ export default function SceneList({ scenes, activeIndex, onSelect, onAdd, onReor
                   relative rounded-lg border-2 px-3 py-2.5 cursor-pointer transition-all
                   ${isActive
                     ? `border-[${colorDef.accent}] ${colorDef.bgLight} shadow-sm`
-                    : "border-surface-200 bg-white hover:border-surface-300 hover:bg-surface-50"
+                    : "border-surface-200 bg-surface-50 hover:border-surface-300 hover:bg-surface-50"
                   }
                   ${isDragOver ? "ring-2 ring-brand-300" : ""}
                 `}
@@ -171,7 +171,7 @@ export default function SceneList({ scenes, activeIndex, onSelect, onAdd, onReor
       <div className="p-2 border-t border-surface-100">
         <button
           onClick={onAdd}
-          className="w-full py-2 rounded-lg border-2 border-dashed border-surface-300 text-xs font-medium text-surface-600 hover:border-brand-400 hover:text-brand-600 hover:bg-brand-50 transition-colors"
+          className="w-full py-2 rounded-lg border-2 border-dashed border-surface-300 text-xs font-medium text-surface-600 hover:border-brand-400 hover:text-brand-600 hover:bg-brand-500/15 transition-colors"
         >
           + Сцена
         </button>

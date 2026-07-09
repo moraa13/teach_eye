@@ -1,140 +1,58 @@
-import { useMemo } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { BoardBlob } from "../canvas/boardPersist";
-import type { TextBlockNodeData, TaskNodeData, ImageNodeData } from "../../stores/board";
+import type { TextBlockNodeData, TaskNodeData, ImageNodeData, CommentNodeData } from "../../stores/board";
+import { CANVAS_W, sortByPosition, readSceneNodes, type LayoutNode } from "./sceneLayout";
 import { getSceneColorDef } from "./sceneColors";
 import RichText from "./RichText";
+import BookImageBlock from "./BookImageBlock";
+import { bankApi } from "../../api";
 
-type TaskEntry = {
-  id: string;
-  data: TaskNodeData;
-};
-
-type TasksByLayout = {
-  left: TaskEntry[];
-  right: TaskEntry[];
-  above: TaskEntry[];
-  below: TaskEntry[];
-  replace: TaskEntry[];
-};
+// Module-level cache so flipping between scenes doesn't refetch stems for the same tasks.
+const stemCache = new Map<number, string>();
 
 type Props = {
   blob: BoardBlob;
   sceneTitle?: string;
   sceneIndex?: number;
+  selectedNodeId?: string | null;
+  onSelectNode?: (nodeId: string) => void;
+  onDoubleClickNode?: (nodeId: string) => void;
+  onAddComment?: (x: number, y: number) => void;
 };
 
-const DIFF_COLOR: Record<string, { bg: string; text: string }> = {
-  easy: { bg: "bg-emerald-100", text: "text-emerald-700" },
-  medium: { bg: "bg-amber-100", text: "text-amber-700" },
-  hard: { bg: "bg-rose-100", text: "text-rose-700" },
-};
+export default function PreviewArea({ blob, sceneTitle, selectedNodeId, onSelectNode, onDoubleClickNode, onAddComment }: Props) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [scale, setScale] = useState(1);
 
-const DIFF_LABEL: Record<string, string> = { easy: "лёгко", medium: "средне", hard: "сложно" };
-
-function TaskCard({ task, index }: { task: TaskEntry; index: number }) {
-  const colorDef = getSceneColorDef(undefined);
-  return (
-    <div className="flex items-center gap-2 p-2.5 rounded-lg border border-surface-200 bg-white hover:shadow-sm transition-shadow">
-      <span className="text-[10px] font-bold text-surface-400 bg-surface-100 rounded-full w-5 h-5 flex items-center justify-center flex-shrink-0">
-        {index + 1}
-      </span>
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-1.5 mb-0.5">
-          {task.data.task.oge_task_number && (
-            <span className="text-[10px] font-bold rounded px-1 py-0.5" style={{ color: colorDef.accent, backgroundColor: `${colorDef.accent}15` }}>
-              №{task.data.task.oge_task_number}
-            </span>
-          )}
-          {task.data.task.difficulty && (
-            <span className={`text-[10px] font-medium rounded px-1 py-0.5 ${DIFF_COLOR[task.data.task.difficulty]?.bg ?? ""} ${DIFF_COLOR[task.data.task.difficulty]?.text ?? ""}`}>
-              {DIFF_LABEL[task.data.task.difficulty] ?? ""}
-            </span>
-          )}
-        </div>
-        <p className="text-xs text-surface-700 leading-snug line-clamp-2">
-          {task.data.task.title}
-        </p>
-      </div>
-    </div>
-  );
-}
-
-function TaskList({ tasks, startIndex = 0 }: { tasks: TaskEntry[]; startIndex?: number }) {
-  if (tasks.length === 0) return null;
-  return (
-    <div className="space-y-1.5">
-      {tasks.map((task, i) => (
-        <TaskCard key={task.id} task={task} index={startIndex + i} />
-      ))}
-    </div>
-  );
-}
-
-export default function PreviewArea({ blob, sceneTitle }: Props) {
-  const entries = useMemo(() => {
-    const textNodes = blob.nodes.filter((n) => n.type === "text");
-    const taskNodes = blob.nodes.filter((n) => n.type === "task");
-    const imageNodes = blob.nodes.filter((n) => n.type === "image");
-
-    const edgeMap = new Map<string, string[]>();
-    const imageEdgeMap = new Map<string, string[]>();
-    for (const edge of blob.edges) {
-      const sourceIsText = textNodes.some((n) => n.id === edge.source);
-      const targetIsTask = taskNodes.some((n) => n.id === edge.target);
-      const targetIsImage = imageNodes.some((n) => n.id === edge.target);
-      if (sourceIsText && targetIsTask) {
-        const existing = edgeMap.get(edge.source) ?? [];
-        existing.push(edge.target);
-        edgeMap.set(edge.source, existing);
-      }
-      if (sourceIsText && targetIsImage) {
-        const existing = imageEdgeMap.get(edge.source) ?? [];
-        existing.push(edge.target);
-        imageEdgeMap.set(edge.source, existing);
-      }
-    }
-
-    return textNodes.map((tn) => {
-      const taskIds = edgeMap.get(tn.id) ?? [];
-      const tasks = taskIds
-        .map((tid) => taskNodes.find((n) => n.id === tid))
-        .filter((n): n is NonNullable<typeof n> => n !== undefined)
-        .map((n) => ({
-          id: n.id,
-          data: n.data as unknown as TaskNodeData,
-        }))
-        .sort((a, b) => (a.data.order_in_scene ?? 0) - (b.data.order_in_scene ?? 0));
-
-      const imageIds = imageEdgeMap.get(tn.id) ?? [];
-      const images = imageIds
-        .map((iid) => imageNodes.find((n) => n.id === iid))
-        .filter((n): n is NonNullable<typeof n> => n !== undefined)
-        .map((n) => ({
-          id: n.id,
-          data: n.data as unknown as ImageNodeData,
-        }));
-
-      const tasksByLayout: TasksByLayout = {
-        left: tasks.filter((t) => t.data.layout === "left"),
-        right: tasks.filter((t) => t.data.layout === "right" || !t.data.layout),
-        above: tasks.filter((t) => t.data.layout === "above"),
-        below: tasks.filter((t) => t.data.layout === "below"),
-        replace: tasks.filter((t) => t.data.layout === "replace"),
-      };
-
-      return {
-        id: tn.id,
-        data: tn.data as unknown as TextBlockNodeData,
-        tasks,
-        tasksByLayout,
-        images,
-      };
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      setScale(Math.min(1, (el.clientWidth - 32) / CANVAS_W));
     });
-  }, [blob]);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const nodes = sortByPosition(readSceneNodes(blob));
+  const canvasHeight = nodes.length > 0
+    ? Math.max(...nodes.map((n) => n.y)) + 300
+    : 600;
+
+  const colorDef = getSceneColorDef(undefined);
+
+  const handleCanvasClick = (e: React.MouseEvent) => {
+    if (e.target === e.currentTarget && onAddComment && e.button === 2) {
+      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      const x = (e.clientX - rect.left) / scale;
+      const y = (e.clientY - rect.top) / scale;
+      onAddComment(Math.round(x), Math.round(y));
+    }
+  };
 
   return (
     <div className="flex-1 flex flex-col bg-surface-50 overflow-hidden">
-      <div className="px-6 py-3 border-b border-surface-200 bg-white flex items-center justify-between">
+      <div className="px-6 py-3 border-b border-surface-200 bg-surface-100 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="text-surface-500">
             <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
@@ -148,15 +66,13 @@ export default function PreviewArea({ blob, sceneTitle }: Props) {
             </>
           )}
         </div>
-        <div className="flex items-center gap-2">
-          <span className="text-[10px] font-medium text-surface-500 bg-surface-100 rounded px-2 py-1">
-            Как увидят ученики
-          </span>
-        </div>
+        <span className="text-[10px] font-medium text-surface-500 bg-surface-100 rounded px-2 py-1">
+          Как увидят ученики
+        </span>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-8">
-        {entries.length === 0 ? (
+      <div ref={containerRef} className="flex-1 overflow-y-auto p-4">
+        {nodes.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-center">
             <div className="w-20 h-20 rounded-2xl bg-surface-100 flex items-center justify-center mb-4">
               <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="text-surface-300">
@@ -168,98 +84,220 @@ export default function PreviewArea({ blob, sceneTitle }: Props) {
             <p className="text-xs text-surface-400">Добавьте контент на доску слева</p>
           </div>
         ) : (
-          <div className="max-w-3xl mx-auto space-y-8">
-            {entries.map((block, blockIndex) => {
-              const isNote = !!block.data.reveal;
-              const hasReplaceTasks = block.tasksByLayout.replace.length > 0;
-
-              return (
-                <div key={block.id || `block-${blockIndex}`} className="group">
-                  {/* Above tasks */}
-                  {block.tasksByLayout.above.length > 0 && (
-                    <div className="mb-3">
-                      <TaskList tasks={block.tasksByLayout.above} startIndex={0} />
-                    </div>
-                  )}
-
-                  {/* Main row with left/right tasks */}
-                  <div className="flex items-start gap-4">
-                    {/* Left tasks */}
-                    {block.tasksByLayout.left.length > 0 && (
-                      <div className="flex-shrink-0 w-56">
-                        <TaskList tasks={block.tasksByLayout.left} startIndex={block.tasksByLayout.above.length} />
-                      </div>
-                    )}
-
-                    {/* Text block */}
-                    <div className="flex-1 min-w-0">
-                      <div className={`rounded-xl p-5 border-2 transition-all ${
-                        isNote
-                          ? "border-emerald-200 bg-emerald-50/50"
-                          : "border-surface-200 bg-white"
-                      }`}>
-                        {hasReplaceTasks ? (
-                          <TaskList tasks={block.tasksByLayout.replace} startIndex={0} />
-                        ) : (
-                          <>
-                            {block.data.text ? (
-                              <RichText
-                                text={block.data.text}
-                                className={
-                                  block.data.variant === "heading"
-                                    ? "text-xl font-bold text-surface-900 leading-tight"
-                                    : "text-sm text-surface-700 leading-relaxed"
-                                }
-                              />
-                            ) : (
-                              <span className="text-surface-300 italic text-sm">
-                                {block.data.variant === "heading" ? "Заголовок…" : "Текст блока…"}
-                              </span>
-                            )}
-                            {block.data.reveal && (
-                              <div className="mt-3 pt-3 border-t border-emerald-200">
-                                <span className="inline-block text-[10px] font-semibold text-emerald-600 bg-emerald-100 rounded px-2 py-1">
-                                  Для записи · {(block.data.reveal_delay_ms ?? 2000) / 1000}с
-                                </span>
-                              </div>
-                            )}
-                          </>
-                        )}
-
-                        {block.images && block.images.length > 0 && (
-                          <div className="mt-3 flex gap-2 flex-wrap">
-                            {block.images.map((img) => (
-                              <img
-                                key={img.id}
-                                src={img.data.url}
-                                alt={img.data.alt ?? ""}
-                                className="max-h-40 rounded-lg border border-surface-200 object-contain"
-                              />
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Right tasks */}
-                    {block.tasksByLayout.right.length > 0 && (
-                      <div className="flex-shrink-0 w-56">
-                        <TaskList tasks={block.tasksByLayout.right} startIndex={block.tasksByLayout.above.length} />
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Below tasks */}
-                  {block.tasksByLayout.below.length > 0 && (
-                    <div className="mt-3">
-                      <TaskList tasks={block.tasksByLayout.below} startIndex={block.tasksByLayout.above.length + block.tasksByLayout.left.length + block.tasksByLayout.right.length + block.tasksByLayout.replace.length} />
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+          <div
+            style={{
+              width: CANVAS_W,
+              minHeight: canvasHeight,
+              transform: `scale(${scale})`,
+              transformOrigin: "top left",
+              position: "relative",
+            }}
+            onClick={handleCanvasClick}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              if (onAddComment) {
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                const x = (e.clientX - rect.left) / scale;
+                const y = (e.clientY - rect.top) / scale;
+                onAddComment(Math.round(x), Math.round(y));
+              }
+            }}
+          >
+            {nodes.map((node) => (
+              <PreviewNode
+                key={node.id}
+                node={node}
+                colorDef={colorDef}
+                isSelected={selectedNodeId === node.id}
+                onSelect={() => onSelectNode?.(node.id)}
+                onDoubleClick={() => onDoubleClickNode?.(node.id)}
+              />
+            ))}
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+function PreviewNode({ node, colorDef, isSelected, onSelect, onDoubleClick }: { node: LayoutNode; colorDef: { accent: string }; isSelected?: boolean; onSelect?: () => void; onDoubleClick?: () => void }) {
+  const data = node.data as Record<string, unknown>;
+
+  if (node.kind === "comment") {
+    const commentData = data as unknown as CommentNodeData;
+    if (commentData.resolved) return null;
+
+    return (
+      <div
+        style={{ position: "absolute", left: node.x, top: node.y }}
+        className={`group cursor-pointer transition-all ${isSelected ? "scale-110" : ""}`}
+        onClick={(e) => { e.stopPropagation(); onSelect?.(); }}
+        onDoubleClick={onDoubleClick}
+      >
+        <div className="relative">
+          <div className="w-8 h-8 rounded-full bg-amber-400 border-2 border-amber-500 shadow-md flex items-center justify-center text-white text-sm">
+            💬
+          </div>
+          {isSelected && (
+            <div className="absolute left-10 top-0 bg-surface-100 rounded-lg shadow-lg border border-surface-200 p-3 min-w-[200px] max-w-[300px] z-10">
+              <p className="text-xs text-surface-700">{commentData.text || "Пустой комментарий"}</p>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (node.kind === "text") {
+    const textData = data as unknown as TextBlockNodeData;
+    const isNote = !!textData.reveal;
+    const nodeWidth = (data.size as { w?: number })?.w ?? 400;
+    const blockStyle = (data.style as string) ?? "plain";
+    const styleClasses: Record<string, string> = {
+      plain: "border-surface-200 bg-surface-100",
+      info: "border-blue-200 bg-blue-50/50",
+      warning: "border-amber-200 bg-amber-50/50",
+      success: "border-emerald-200 bg-emerald-50/50",
+    };
+
+    return (
+      <div
+        style={{ position: "absolute", left: node.x, top: node.y, width: nodeWidth }}
+        className={`rounded-xl p-4 border-2 transition-all ${isSelected ? "ring-2 ring-brand-500 shadow-lg" : ""} ${
+          isNote ? "border-emerald-200 bg-emerald-50/50" : (styleClasses[blockStyle] ?? styleClasses.plain)
+        }`}
+        onClick={() => onSelect?.()}
+        onDoubleClick={onDoubleClick}
+      >
+        {textData.text ? (
+          <RichText
+            text={textData.text}
+            className={textData.variant === "heading" ? "text-lg font-bold text-surface-900 leading-tight" : "text-sm text-surface-700 leading-relaxed"}
+          />
+        ) : (
+          <span className="text-surface-300 italic text-sm">
+            {textData.variant === "heading" ? "Заголовок..." : "Текст блока..."}
+          </span>
+        )}
+        {textData.reveal && (
+          <div className="mt-2 pt-2 border-t border-emerald-200">
+            <span className="inline-block text-[10px] font-semibold text-emerald-600 bg-emerald-100 rounded px-2 py-1">
+              Для записи · {(textData.reveal_delay_ms ?? 2000) / 1000}с
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (node.kind === "task") {
+    const taskData = data as unknown as TaskNodeData;
+    const task = taskData.task;
+    const nodeWidth = (data.size as { w?: number })?.w ?? 360;
+
+    return (
+      <div
+        style={{ position: "absolute", left: node.x, top: node.y, width: nodeWidth }}
+        className={`transition-all ${isSelected ? "ring-2 ring-brand-500 rounded-2xl shadow-lg" : ""}`}
+        onClick={() => onSelect?.()}
+        onDoubleClick={onDoubleClick}
+      >
+        <TaskPreviewCard task={task} colorDef={colorDef} />
+      </div>
+    );
+  }
+
+  if (node.kind === "image") {
+    const imgData = data as unknown as ImageNodeData;
+    const nodeWidth = (data.size as { w?: number })?.w ?? 300;
+
+    return (
+      <div
+        style={{ position: "absolute", left: node.x, top: node.y, width: nodeWidth }}
+        className={`transition-all ${isSelected ? "ring-2 ring-brand-500 rounded-xl shadow-lg" : ""}`}
+        onClick={() => onSelect?.()}
+        onDoubleClick={onDoubleClick}
+      >
+        {/* PreviewArea — это превью у учителя, lightbox в нём не нужен, чтобы клик не уводил
+            от выделения узла на канвасе. */}
+        <BookImageBlock
+          url={imgData.url}
+          caption={imgData.caption}
+          alt={imgData.alt ?? ""}
+          zoomable={false}
+        />
+      </div>
+    );
+  }
+
+  return null;
+}
+
+// Renders the bank task the way the student sees it: header badge + full stem_html.
+// Pulled out of <ShortAnswerCard> so the teacher's right-pane preview matches the live runtime.
+function TaskPreviewCard({ task, colorDef }: { task: TaskNodeData["task"]; colorDef: { accent: string } }) {
+  const [stemHtml, setStemHtml] = useState<string | null>(() => stemCache.get(task.id) ?? null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const cached = stemCache.get(task.id);
+    if (cached !== undefined) {
+      setStemHtml(cached);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    bankApi
+      .getFull(task.id)
+      .then((full) => {
+        if (cancelled) return;
+        stemCache.set(task.id, full.stem_html ?? "");
+        setStemHtml(full.stem_html ?? "");
+      })
+      .catch(() => {
+        if (!cancelled) setStemHtml("");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [task.id]);
+
+  const examNum = task.exam_task_number ?? task.oge_task_number;
+  const trackLabel = task.task_source === "kege" ? "КЕГЭ" : "ОГЭ";
+
+  return (
+    <div className="rounded-2xl border-2 border-surface-200 bg-white shadow-sm p-5 space-y-4">
+      {examNum != null && (
+        <div
+          className="inline-flex items-center gap-1.5 text-xs font-semibold rounded-full px-3 py-1"
+          style={{ color: colorDef.accent, backgroundColor: `${colorDef.accent}1f` }}
+        >
+          <span>{trackLabel}</span>
+          <span className="w-1 h-1 rounded-full" style={{ backgroundColor: `${colorDef.accent}80` }} />
+          <span>Задание №{examNum}</span>
+        </div>
+      )}
+
+      {loading && stemHtml === null ? (
+        <p className="text-sm text-surface-400 italic">Загружаем условие…</p>
+      ) : stemHtml ? (
+        // Same rendering surface as the student-facing ShortAnswerCard so the teacher sees
+        // tables/images/file links exactly as the lesson runtime will draw them.
+        <div
+          className="kege-stem text-base text-surface-900 leading-relaxed space-y-3 [&_table]:border-collapse [&_td]:border [&_td]:border-surface-300 [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:border-surface-300 [&_th]:px-2 [&_th]:py-1 [&_img]:max-w-full [&_img]:h-auto [&_img]:my-2 [&_a[download]]:inline-flex [&_a[download]]:items-center [&_a[download]]:gap-1.5 [&_a[download]]:px-3 [&_a[download]]:py-1.5 [&_a[download]]:rounded-lg [&_a[download]]:bg-brand-500/15 [&_a[download]]:text-brand-700 [&_a[download]]:font-medium [&_a[download]]:no-underline"
+          dangerouslySetInnerHTML={{ __html: stemHtml }}
+        />
+      ) : (
+        <p className="text-base text-surface-900 leading-relaxed whitespace-pre-line">{task.title}</p>
+      )}
+
+      {/* Read-only stand-in for the student's answer field — same shape, no interactivity. */}
+      <div className="flex rounded-xl border-2 border-surface-200 overflow-hidden opacity-70">
+        <div className="flex-1 px-4 py-3 text-sm text-surface-400 bg-surface-50">Введи ответ…</div>
+        <div className="px-5 py-3 bg-brand-500 text-white text-sm font-semibold shrink-0">→</div>
       </div>
     </div>
   );

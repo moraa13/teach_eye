@@ -33,6 +33,7 @@ debug-*.log
 # Local env / secrets
 .env
 .env.*
+!.env.example
 *.local
 .bash_history
 .python_history
@@ -44,8 +45,16 @@ debug-*.log
 *.zip
 *.7z
 *.msi
+*.bak
+*.bak-*
 
 # Project-generated artifacts
+work/
+tmp/
+.tmp/
+uploads/
+server/uploads/
+server/static/uploads/
 desktop/lesson-app/dist/
 desktop/lesson-app/release/
 desktop/lesson-app/node_modules/
@@ -53,6 +62,8 @@ desktop/lesson-app/src-tauri/target/
 dist/
 build/
 *.db
+*.sqlite
+*.sqlite3
 *.db-shm
 *.db-wal
 *.db-shm.bak-*
@@ -63,6 +74,15 @@ build/
 vikunja/
 vikunja-deploy/
 AI-Engineering-Coach/
+
+# PDF source files (only canonical JSON is committed)
+shared/data/books/*.pdf
+shared/data/books/*_images/
+
+# Scraped corpora — dev-only, never shipped in the prod image (see docs/EGE_CONSTRUCTOR_PLAN.md).
+data/raw/
+data/cache/
+data/templates/
 
 # Claude Code / agent runtime artifacts
 .agents/

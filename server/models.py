@@ -1,10 +1,9 @@
 # [VIBE-CONTEXT]
 # Role: Defines all SQLAlchemy ORM models and the database engine for the Teacher's Eye backend.
-# State: Session 11 — classic session/submission models remain intact, and Lesson Mode adds
-#        lessons, scenes, widgets, lesson runs, participant state, and code-run history.
-# Why: SQLite keeps the server fully self-contained during development; JSON-backed text fields
-#      let Lesson Mode evolve quickly before a heavier schema or external DB is needed.
+# State: Session 24 — added Subject model for multi-subject support.
+# Why: SQLite for development, PostgreSQL for production. DATABASE_URL from environment.
 
+import os
 from datetime import datetime
 
 from sqlalchemy import (
@@ -24,27 +23,47 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import backref, declarative_base, relationship, sessionmaker
 
-DATABASE_URL = "sqlite:///./teacher_eye.db"
+# Database URL from environment, default to SQLite for development
+DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///./teacher_eye.db")
 
-# connect_args is required for SQLite to work safely with FastAPI's thread-per-request model.
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+# Engine configuration depends on database type
+if DATABASE_URL.startswith("sqlite"):
+    # SQLite needs special handling for multi-threading
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, connection_record):
+        """WAL + busy_timeout reduce 'database is locked'; synchronous=NORMAL is typical with WAL."""
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+        finally:
+            cursor.close()
+else:
+    # PostgreSQL and other databases
+    engine = create_engine(DATABASE_URL)
+
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
-
-@event.listens_for(engine, "connect")
-def _set_sqlite_pragma(dbapi_connection, connection_record):
-    """WAL + busy_timeout reduce 'database is locked'; synchronous=NORMAL is typical with WAL."""
-    if not str(DATABASE_URL).startswith("sqlite"):
-        return
-    cursor = dbapi_connection.cursor()
-    try:
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.execute("PRAGMA busy_timeout=5000")
-    finally:
-        cursor.close()
-
 Base = declarative_base()
+
+
+class Subject(Base):
+    """A school subject (informatics, math, physics, etc.).
+
+    Allows the platform to support multiple subjects in the future.
+    Each subject has its own task taxonomy and templates.
+    """
+
+    __tablename__ = "subjects"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False, unique=True, index=True)
+    task_number_label = Column(String, default="№ задания")  # e.g., "№ задания ОГЭ"
+    taxonomy_json = Column(Text, nullable=True)  # JSON tree of topics
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class Teacher(Base):
@@ -68,10 +87,30 @@ class Teacher(Base):
 
     students = relationship("Student", back_populates="teacher")
     lessons = relationship("Lesson", back_populates="teacher")
+    settings = relationship("TeacherSettings", back_populates="teacher", uselist=False, cascade="all, delete-orphan")
     sent_messages = relationship("Message", foreign_keys="Message.from_teacher_id", back_populates="from_teacher")
     received_messages = relationship("Message", foreign_keys="Message.to_teacher_id", back_populates="to_teacher")
     sent_shares = relationship("LessonShare", foreign_keys="LessonShare.from_teacher_id", back_populates="from_teacher")
     received_shares = relationship("LessonShare", foreign_keys="LessonShare.to_teacher_id", back_populates="to_teacher")
+
+
+class TeacherSettings(Base):
+    """Teacher-specific settings: default lesson duration, classes, subject.
+
+    One-to-one with Teacher. Created automatically when teacher first saves settings.
+    """
+
+    __tablename__ = "teacher_settings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False, unique=True)
+    default_lesson_duration = Column(Integer, default=45)  # minutes
+    classes_json = Column(Text, nullable=True)  # JSON array of class names
+    subject = Column(String, default="Информатика")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    teacher = relationship("Teacher", back_populates="settings")
 
 
 class Student(Base):
@@ -125,6 +164,7 @@ class Task(Base):
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String, nullable=False)
     task_type = Column(String)
+    subject_id = Column(Integer, ForeignKey("subjects.id"), nullable=True)
     # [LOGIC-ANCHOR] image_data stores raw PNG bytes — never returned in list endpoints, only via /tasks/{id}/image.
     image_data = Column(LargeBinary, nullable=True)
     solution_code = Column(Text, nullable=True)
@@ -143,7 +183,9 @@ class Task(Base):
     # from task_spec_status: the former is the editorial lifecycle, the latter the AI-ingest state.
     difficulty = Column(String, nullable=True, index=True)        # easy | medium | hard
     difficulty_score = Column(Integer, nullable=True)             # optional fine 0..100 for sorting
-    oge_task_number = Column(Integer, nullable=True, index=True)  # ОГЭ задание № 1..15 (the "type" axis)
+    track_id = Column(Integer, ForeignKey("exam_tracks.id"), nullable=True, index=True)  # which track owns this task
+    exam_task_number = Column(Integer, nullable=True, index=True) # 1..task_count within the track
+    oge_task_number = Column(Integer, nullable=True, index=True)  # deprecated alias of exam_task_number — read-only fallback
     answer_format = Column(String, nullable=True)                 # denormalized from spec for filtering
     canonical_answer = Column(Text, nullable=True)                # verified answer in flat graded form
     verify_kind = Column(String, nullable=True)                   # exact | set | numeric | regex | none
@@ -155,6 +197,7 @@ class Task(Base):
     hints_json = Column(Text, nullable=True)                      # 3-tier hint ladder for Socratic hints
 
     submissions = relationship("Submission", back_populates="task")
+    subject = relationship("Subject")
     topic_links = relationship("TaskTopicLink", back_populates="task", cascade="all, delete-orphan")
     template = relationship("TaskTemplate", back_populates="variants")
 
@@ -224,6 +267,7 @@ class Lesson(Base):
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String, nullable=False)
     teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
+    subject_id = Column(Integer, ForeignKey("subjects.id"), nullable=True)
     grade_band = Column(String, nullable=True)
     topic = Column(String, nullable=True)
     level = Column(String, nullable=True)
@@ -232,10 +276,12 @@ class Lesson(Base):
     tags_json = Column(Text, nullable=True)
     status = Column(String, default="draft")
     is_template = Column(Boolean, default=True)
+    is_gallery_template = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     teacher = relationship("Teacher", back_populates="lessons")
+    subject = relationship("Subject")
     scenes = relationship("LessonScene", back_populates="lesson", cascade="all, delete-orphan")
     runs = relationship("LessonRun", back_populates="lesson")
 
@@ -406,12 +452,37 @@ class LessonStarEvent(Base):
 # ===========================================================================
 
 
+class ExamTrack(Base):
+    """A study track that hosts numbered task families.
+
+    Each track is one tab in the constructor: ОГЭ (15 numbers), ЕГЭ (27 numbers), or a school
+    grade ("7 кл", "8 кл", …) with free-form task numbering. is_exam = True means the track has
+    a fixed task count and number axis (the constructor renders a 1..task_count grid); is_exam =
+    False means the track lists templates by topic instead. Seeded in migration 031.
+    """
+
+    __tablename__ = "exam_tracks"
+
+    id = Column(Integer, primary_key=True)
+    slug = Column(String(length=64), nullable=False, unique=True, index=True)
+    title = Column(String(length=128), nullable=False)
+    short_title = Column(String(length=32), nullable=False)
+    task_count = Column(Integer, nullable=True)
+    sort_order = Column(Integer, nullable=False, default=0, index=True)
+    icon = Column(String(length=16), nullable=True)
+    color = Column(String(length=16), nullable=True)
+    is_exam = Column(Boolean, nullable=False, default=False)
+
+
 class TaskTopic(Base):
     """A node in the informatics topic taxonomy (a self-referential tree).
 
     Kept as a tree (parent_id) so the taxonomy can deepen or be re-labelled by editing rows and
-    re-running the seed — never an Alembic migration. oge_task_number links a topic to its ОГЭ
-    task slot when applicable; category nodes leave it NULL.
+    re-running the seed — never an Alembic migration. exam_task_number links a topic to its
+    fixed-track task slot (e.g. ОГЭ-4, ЕГЭ-13) when applicable; category nodes leave it NULL.
+    track_id pins which exam_track the slot belongs to — needed once we have multiple tracks
+    sharing task-number axes. oge_task_number is the pre-migration-031 alias and is kept until
+    every reader has switched to exam_task_number.
     """
 
     __tablename__ = "task_topics"
@@ -420,7 +491,9 @@ class TaskTopic(Base):
     slug = Column(String, nullable=False, unique=True, index=True)
     title = Column(String, nullable=False)
     parent_id = Column(Integer, ForeignKey("task_topics.id"), nullable=True)
-    oge_task_number = Column(Integer, nullable=True, index=True)
+    track_id = Column(Integer, ForeignKey("exam_tracks.id"), nullable=True, index=True)
+    exam_task_number = Column(Integer, nullable=True, index=True)
+    oge_task_number = Column(Integer, nullable=True, index=True)  # deprecated alias of exam_task_number
     sort_order = Column(Integer, default=0)
     meta_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -450,7 +523,7 @@ class TaskTopicLink(Base):
 
 
 class TaskTemplate(Base):
-    """A parameterized task recipe — toggling its params with a seed generates a Task variant.
+    """A parameterized task recipe - toggling its params with a seed generates a Task variant.
 
     template_json holds the param schema + render recipe (schema_version "oge_template_v1").
     Generated variants are ordinary Task rows whose template_id points back here.
@@ -460,7 +533,10 @@ class TaskTemplate(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String, nullable=False)
-    oge_task_number = Column(Integer, nullable=True, index=True)
+    subject_id = Column(Integer, ForeignKey("subjects.id"), nullable=True)
+    track_id = Column(Integer, ForeignKey("exam_tracks.id"), nullable=True, index=True)
+    exam_task_number = Column(Integer, nullable=True, index=True)
+    oge_task_number = Column(Integer, nullable=True, index=True)  # deprecated alias of exam_task_number
     difficulty = Column(String, nullable=True)
     widget_type = Column(String, nullable=True)
     base_topic_id = Column(Integer, ForeignKey("task_topics.id"), nullable=True)
@@ -470,6 +546,8 @@ class TaskTemplate(Base):
     status = Column(String, default="draft")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    subject = relationship("Subject")
 
     base_topic = relationship("TaskTopic")
     variants = relationship("Task", back_populates="template")
@@ -558,7 +636,9 @@ class TaskAttempt(Base):
     task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
     lesson_run_id = Column(Integer, ForeignKey("lesson_runs.id"), nullable=True)
     scene_id = Column(Integer, nullable=True)
-    oge_task_number = Column(Integer, nullable=True, index=True)  # denormalized from the task
+    track_id = Column(Integer, ForeignKey("exam_tracks.id"), nullable=True, index=True)  # denormalized from the task
+    exam_task_number = Column(Integer, nullable=True, index=True) # denormalized from the task
+    oge_task_number = Column(Integer, nullable=True, index=True)  # deprecated alias of exam_task_number
     topic_slug = Column(String, nullable=True, index=True)        # primary topic, denormalized
     answer_text = Column(Text, nullable=True)
     is_correct = Column(Boolean, nullable=False, default=False)
@@ -633,6 +713,10 @@ class UploadedImage(Base):
     filename = Column(String, nullable=True)
     content_type = Column(String, default="image/png")
     data = Column(LargeBinary, nullable=False)
+    # SHA-256 hex of `data`, set by seed_materials so re-runs dedupe by content. NULL on legacy
+    # / uploaded images because filename uniqueness was the prior story; a backfill is not worth
+    # the churn.
+    content_hash = Column(String, nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -683,3 +767,106 @@ class LessonShare(Base):
     lesson = relationship("Lesson")
     from_teacher = relationship("Teacher", foreign_keys=[from_teacher_id], back_populates="sent_shares")
     to_teacher = relationship("Teacher", foreign_keys=[to_teacher_id], back_populates="received_shares")
+
+
+class LessonSchedule(Base):
+    """A recurring schedule entry for automatic lesson selection.
+
+    Maps a weekday + lesson slot to a specific lesson and class.
+    The start page uses this to show the teacher what lesson is coming up next.
+    """
+
+    __tablename__ = "lesson_schedule"
+    __table_args__ = (
+        Index("ix_lesson_schedule_teacher_weekday", "teacher_id", "weekday"),
+        UniqueConstraint("teacher_id", "weekday", "lesson_number", "class_name", name="uq_schedule_slot"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
+    lesson_id = Column(Integer, ForeignKey("lessons.id"), nullable=False)
+    class_name = Column(String, nullable=False)
+    weekday = Column(Integer, nullable=False)  # 0=Monday, 6=Sunday
+    lesson_number = Column(Integer, nullable=False)  # 1-10 school lesson slot
+    room = Column(String, nullable=True)  # classroom number, e.g., "4.21"
+    active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    lesson = relationship("Lesson")
+    teacher = relationship("Teacher")
+
+
+class Material(Base):
+    __tablename__ = "materials"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, nullable=False)
+    grade = Column(String, nullable=True)
+    description = Column(Text, nullable=True)
+    source_info = Column(String, nullable=True)
+    subject_id = Column(Integer, ForeignKey("subjects.id"), nullable=True)
+    teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
+    is_shared = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    teacher = relationship("Teacher")
+    subject = relationship("Subject")
+    sections = relationship("MaterialSection", back_populates="material", cascade="all, delete-orphan")
+
+
+class MaterialSection(Base):
+    __tablename__ = "material_sections"
+    __table_args__ = (
+        Index("ix_material_sections_material", "material_id", "order_index"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    material_id = Column(Integer, ForeignKey("materials.id"), nullable=False)
+    parent_id = Column(Integer, ForeignKey("material_sections.id"), nullable=True)
+    number = Column(String, nullable=True)
+    title = Column(String, nullable=False)
+    order_index = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    material = relationship("Material", back_populates="sections")
+    parent = relationship("MaterialSection", remote_side="MaterialSection.id", backref="children")
+    chunks = relationship("MaterialChunk", back_populates="section", cascade="all, delete-orphan")
+
+
+class MaterialChunk(Base):
+    __tablename__ = "material_chunks"
+    __table_args__ = (
+        Index("ix_material_chunks_section", "section_id", "order_index"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    section_id = Column(Integer, ForeignKey("material_sections.id"), nullable=False)
+    order_index = Column(Integer, nullable=False, default=0)
+    chunk_type = Column(String, nullable=False)
+    text_content = Column(Text, nullable=True)
+    image_id = Column(Integer, ForeignKey("uploaded_images.id"), nullable=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    caption = Column(String, nullable=True)
+    meta_json = Column(Text, nullable=True)
+    # Layout hint from the source book ("left" | "center" | "right") — used by the
+    # "Вставить параграф" sidebar in the scene editor to drop each chunk into the same
+    # column as in the printed page. NULL on legacy rows; UI defaults missing values to "left".
+    layout_hint = Column(String(16), nullable=False, server_default="left", default="left")
+
+    section = relationship("MaterialSection", back_populates="chunks")
+    image = relationship("UploadedImage")
+    task = relationship("Task")
+
+
+class LessonRunBoardEvent(Base):
+    __tablename__ = "lesson_run_board_events"
+    __table_args__ = (Index("ix_board_events_run_seq", "lesson_run_id", "id"),)
+
+    id = Column(Integer, primary_key=True)
+    lesson_run_id = Column(Integer, ForeignKey("lesson_runs.id"), nullable=False)
+    page_index = Column(Integer, nullable=False, default=0)
+    event_type = Column(String, nullable=False)
+    payload_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)

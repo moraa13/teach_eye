@@ -72,17 +72,43 @@ export default function EulerCount({ widget, lessonRunId, sceneId, onCorrect, on
 
   if (is3) {
     const rows = (["a", "b", "c", "ab", "ac", "bc", "abc", "u"] as const).filter((q) => k[q] != null || q === cfg.find);
+    const A = words[0] ?? "A";
+    const B = words[1] ?? "B";
+    const C = words[2] ?? "C";
+    const show3 = (key: string) => (k[key] == null ? "?" : String(k[key]));
     return (
       <div className="space-y-4">
         {cfg.oge_task_number && (
-          <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-50 rounded-full px-3 py-1">ОГЭ · Задание №{cfg.oge_task_number}</div>
+          <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-500/15 rounded-full px-3 py-1">ОГЭ · Задание №{cfg.oge_task_number}</div>
         )}
         <p className="text-xs text-surface-600">| — ИЛИ, &nbsp; & — И. По таблице запросов найди нужное число.</p>
+
+        {/* 3-set Venn diagram */}
+        <svg viewBox="0 0 320 220" className="w-full max-w-sm mx-auto">
+          <circle cx="110" cy="85" r="70" fill="#4f72f5" fillOpacity="0.10" stroke="#4f72f5" strokeWidth="2" />
+          <circle cx="210" cy="85" r="70" fill="#f59e0b" fillOpacity="0.10" stroke="#f59e0b" strokeWidth="2" />
+          <circle cx="160" cy="165" r="70" fill="#10b981" fillOpacity="0.10" stroke="#10b981" strokeWidth="2" />
+
+          <text x="70" y="30" textAnchor="middle" className="fill-brand-700 text-[13px] font-semibold">{A}</text>
+          <text x="250" y="30" textAnchor="middle" className="fill-amber-700 text-[13px] font-semibold">{B}</text>
+          <text x="160" y="210" textAnchor="middle" className="fill-emerald-700 text-[13px] font-semibold">{C}</text>
+
+          <text x="75" y="85" textAnchor="middle" className="fill-surface-900 text-[14px] font-bold">{show3("a")}</text>
+          <text x="245" y="85" textAnchor="middle" className="fill-surface-900 text-[14px] font-bold">{show3("b")}</text>
+          <text x="160" y="185" textAnchor="middle" className="fill-surface-900 text-[14px] font-bold">{show3("c")}</text>
+
+          <text x="135" y="75" textAnchor="middle" className="fill-surface-900 text-[13px] font-bold">{show3("ab")}</text>
+          <text x="110" y="130" textAnchor="middle" className="fill-surface-900 text-[13px] font-bold">{show3("ac")}</text>
+          <text x="210" y="130" textAnchor="middle" className="fill-surface-900 text-[13px] font-bold">{show3("bc")}</text>
+
+          <text x="160" y="115" textAnchor="middle" className="fill-surface-900 text-[13px] font-bold">{show3("abc")}</text>
+        </svg>
+
         <table className="w-full text-sm border-collapse">
           <thead><tr className="bg-surface-50"><th className="border border-surface-200 px-2 py-1 text-left">Запрос</th><th className="border border-surface-200 px-2 py-1">Найдено</th></tr></thead>
           <tbody>
             {rows.map((q) => (
-              <tr key={q} className={q === cfg.find ? "bg-brand-50/50" : ""}>
+              <tr key={q} className={q === cfg.find ? "bg-brand-500/10" : ""}>
                 <td className="border border-surface-200 px-2 py-1">{q3label(words, q)}</td>
                 <td className="border border-surface-200 px-2 py-1 text-center font-semibold">{q === cfg.find ? "?" : k[q]}</td>
               </tr>
@@ -100,7 +126,7 @@ export default function EulerCount({ widget, lessonRunId, sceneId, onCorrect, on
   return (
     <div className="space-y-4">
       {cfg.oge_task_number && (
-        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-50 rounded-full px-3 py-1">ОГЭ · Задание №{cfg.oge_task_number}</div>
+        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-500/15 rounded-full px-3 py-1">ОГЭ · Задание №{cfg.oge_task_number}</div>
       )}
       <svg viewBox="0 0 320 180" className="w-full max-w-sm mx-auto">
         <circle cx="120" cy="95" r="72" fill="#4f72f5" fillOpacity="0.12" stroke="#4f72f5" strokeWidth="2" />

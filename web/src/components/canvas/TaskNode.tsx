@@ -26,7 +26,7 @@ export default function TaskNode({ data, selected }: NodeProps<TaskNodeData>) {
 
       <div className="flex items-center gap-1.5 mb-1">
         {task.oge_task_number && (
-          <span className="text-[11px] font-bold text-brand-500 bg-brand-50 rounded-md px-1.5 py-0.5">
+          <span className="text-[11px] font-bold text-brand-500 bg-brand-500/15 rounded-md px-1.5 py-0.5">
             №{task.oge_task_number}
           </span>
         )}

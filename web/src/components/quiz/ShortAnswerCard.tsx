@@ -19,9 +19,16 @@ export default function ShortAnswerCard({ widget, onCorrect, onWrong, lessonRunI
   const cfg = widget.config as {
     task_id: number;
     prompt: string;
+    /** Rich HTML stem (КЕГЭ/ОГЭ freeform: tables, images, attached files as data: URLs). */
+    stem_html?: string;
     answer_format: string;
     oge_task_number: number | null;
+    /** True when /grade returns a real verdict; False for open-ended (verify_kind="none") tasks. */
+    auto_graded?: boolean;
+    server_graded?: boolean;
   };
+
+  const isAutoGraded = cfg.auto_graded ?? cfg.server_graded ?? true;
 
   const [answer, setAnswer] = useState("");
   const [state, setState] = useState<State>("idle");
@@ -31,7 +38,17 @@ export default function ShortAnswerCard({ widget, onCorrect, onWrong, lessonRunI
   const [attemptNumber, setAttemptNumber] = useState<number | null>(null);
   const showStar = useStarStore((s) => s.show);
 
+  function submitSelfCheck() {
+    // Open-ended task — no verdict, no grade call. Student writes their answer, marks "Готово",
+    // teacher reviews answers in the dashboard afterwards.
+    if (!answer.trim() || state === "correct") return;
+    setState("correct");
+    setPhrase("Ответ зафиксирован — учитель проверит вручную.");
+    setTimeout(onCorrect, 1200);
+  }
+
   async function submit() {
+    if (!isAutoGraded) return submitSelfCheck();
     if (!answer.trim() || state === "loading" || state === "correct") return;
     setState("loading");
     try {
@@ -78,19 +95,35 @@ export default function ShortAnswerCard({ widget, onCorrect, onWrong, lessonRunI
   return (
     <div className="space-y-4">
       {cfg.oge_task_number && (
-        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-50 rounded-full px-3 py-1">
+        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-500/15 rounded-full px-3 py-1">
           <span>ОГЭ</span>
           <span className="w-1 h-1 rounded-full bg-brand-300" />
           <span>Задание №{cfg.oge_task_number}</span>
         </div>
       )}
 
-      <p className="text-base text-surface-900 leading-relaxed whitespace-pre-line">
-        {cfg.prompt}
-      </p>
+      {cfg.stem_html ? (
+        // Trusted: stem_html is authored by the teacher or seeded server-side (e.g. КЕГЭ scrape) —
+        // never raw student input. Carries inline images, tables, and `data:` URL file attachments
+        // so the whole task travels as one block.
+        <div
+          className="kege-stem text-base text-surface-900 leading-relaxed space-y-3 [&_table]:border-collapse [&_td]:border [&_td]:border-surface-300 [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:border-surface-300 [&_th]:px-2 [&_th]:py-1 [&_img]:max-w-full [&_img]:h-auto [&_img]:my-2 [&_a[download]]:inline-flex [&_a[download]]:items-center [&_a[download]]:gap-1.5 [&_a[download]]:px-3 [&_a[download]]:py-1.5 [&_a[download]]:rounded-lg [&_a[download]]:bg-brand-500/15 [&_a[download]]:text-brand-700 [&_a[download]]:font-medium [&_a[download]]:no-underline [&_a[download]]:hover:bg-brand-500/25"
+          dangerouslySetInnerHTML={{ __html: cfg.stem_html }}
+        />
+      ) : (
+        <p className="text-base text-surface-900 leading-relaxed whitespace-pre-line">
+          {cfg.prompt}
+        </p>
+      )}
 
       {cfg.answer_format && (
         <p className="text-xs text-surface-700">Формат ответа: {cfg.answer_format}</p>
+      )}
+
+      {!isAutoGraded && (
+        <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+          Открытый ответ — проверит учитель. Когда напишешь, нажми «Готово».
+        </p>
       )}
 
       <div className={`flex rounded-xl border-2 transition-colors overflow-hidden ${borderColor}`}>
@@ -110,7 +143,7 @@ export default function ShortAnswerCard({ widget, onCorrect, onWrong, lessonRunI
         >
           {state === "loading" ? (
             <span className="block w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-          ) : "→"}
+          ) : isAutoGraded ? "→" : "Готово"}
         </button>
       </div>
 

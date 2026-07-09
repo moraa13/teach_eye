@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { templateApi, bankApi } from "../api";
 import type { TaskTemplate, TemplateSlot, TemplatePreview, GenerateResult } from "../api";
+import FileGeneratorPanel from "./task-editor/FileGeneratorPanel";
 
 const DIFF_COLOR: Record<string, string> = {
   easy:   "bg-emerald-50 text-emerald-700 border-emerald-200",
@@ -69,8 +70,8 @@ function SlotPickerPopup({
         <button
           key={opt}
           onClick={() => { onPick(opt); onClose(); }}
-          className={`w-full text-left text-xs px-3 py-1.5 hover:bg-brand-50 hover:text-brand-700 transition-colors ${
-            opt === currentValue ? "bg-brand-50 text-brand-700 font-medium" : "text-surface-800"
+          className={`w-full text-left text-xs px-3 py-1.5 hover:bg-brand-500/15 hover:text-brand-700 transition-colors ${
+            opt === currentValue ? "bg-brand-500/15 text-brand-700 font-medium" : "text-surface-800"
           }`}
         >
           {opt}
@@ -136,7 +137,7 @@ function RenderedText({
         <span key={slotId} className="relative inline-block">
           <button
             onClick={() => setOpenSlot(openSlot === slotId ? null : slotId)}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-brand-100 text-brand-700 text-[13px] font-medium border border-brand-300 hover:bg-brand-200 transition-colors leading-snug"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-brand-500/25 text-brand-700 text-[13px] font-medium border border-brand-300 hover:bg-brand-200 transition-colors leading-snug"
           >
             {seg.value}
             <span className="text-brand-400 text-[10px]">▾</span>
@@ -280,7 +281,7 @@ export default function TemplateEditor({ template, lessonId, lessonTitle, onAdde
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-surface-100 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="text-[11px] font-bold text-brand-500 bg-brand-50 rounded px-1.5 py-0.5 shrink-0">
+          <span className="text-[11px] font-bold text-brand-500 bg-brand-500/15 rounded px-1.5 py-0.5 shrink-0">
             №{template.oge_task_number}
           </span>
           <span className={`text-[11px] border rounded px-1.5 py-0.5 shrink-0 ${DIFF_COLOR[template.difficulty] ?? ""}`}>
@@ -328,6 +329,14 @@ export default function TemplateEditor({ template, lessonId, lessonTitle, onAdde
               />
             ))}
         </div>
+
+        {/* File generator (only for ege-file-tuples family) */}
+        {template.task_family === "ege-file-tuples" && (
+          <FileGeneratorPanel
+            slotValues={slotValues}
+            onAnswerComputed={(ans) => handleSlotChange("expected_answer", String(ans))}
+          />
+        )}
 
         {/* Extra text (+) */}
         <div>
@@ -383,7 +392,7 @@ export default function TemplateEditor({ template, lessonId, lessonTitle, onAdde
                 <button
                   onClick={handlePublishToLibrary}
                   disabled={publishing}
-                  className="w-full py-2 rounded-xl border border-brand-300 text-brand-600 text-xs font-medium hover:bg-brand-50 disabled:opacity-40 transition-colors"
+                  className="w-full py-2 rounded-xl border border-brand-300 text-brand-600 text-xs font-medium hover:bg-brand-500/15 disabled:opacity-40 transition-colors"
                 >
                   {publishing ? "Сохраняем…" : "📚 Сохранить в библиотеку"}
                 </button>
@@ -507,6 +516,7 @@ function SlotControl({
     );
   }
 
+  // FileGeneratorPanel is declared below; SlotControl falls through to text.
   if (slot.type === "text" || slot.type === "list" || slot.type === "codes") {
     return (
       <div className="flex items-center gap-2">

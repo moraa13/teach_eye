@@ -51,7 +51,7 @@ export default function GamesHub({ unlocked }: GamesHubProps) {
               }`}
             >
               <div className="flex items-start justify-between mb-2">
-                <span className="text-xs font-semibold text-brand-600 bg-brand-50 rounded px-2 py-0.5">
+                <span className="text-xs font-semibold text-brand-600 bg-brand-500/15 rounded px-2 py-0.5">
                   {game.theme}
                 </span>
                 {!unlocked && <span className="text-lg"></span>}

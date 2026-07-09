@@ -75,7 +75,7 @@ export default function GraphPaths({ widget, lessonRunId, sceneId, onCorrect, on
   return (
     <div className="space-y-4">
       {cfg.oge_task_number && (
-        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-50 rounded-full px-3 py-1">
+        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 bg-brand-500/15 rounded-full px-3 py-1">
           ОГЭ · Задание №{cfg.oge_task_number}
         </div>
       )}
@@ -115,7 +115,7 @@ export default function GraphPaths({ widget, lessonRunId, sceneId, onCorrect, on
                   onChange={(e) => setCount(n, e.target.value)}
                   placeholder="?"
                   className={`mt-1 w-9 h-6 text-center text-xs rounded border focus:outline-none ${
-                    isTgt ? "border-brand-400 bg-brand-50 font-bold" : "border-surface-200 bg-white"
+                    isTgt ? "border-brand-400 bg-brand-500/15 font-bold" : "border-surface-200 bg-white"
                   }`}
                 />
               </div>
